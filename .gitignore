@@ -3,6 +3,7 @@ dist/
 .env
 server/uploads/
 server/backups/
+server/backup-config.json
 *.db
 *.db-shm
 *.db-wal

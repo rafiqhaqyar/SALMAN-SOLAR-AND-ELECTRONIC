@@ -22,12 +22,15 @@ CREATE TABLE IF NOT EXISTS users (
 
 CREATE TABLE IF NOT EXISTS categories (
   id INT AUTO_INCREMENT PRIMARY KEY,
+  parent_id INT NULL,
   name VARCHAR(150) NOT NULL UNIQUE,
   slug VARCHAR(160) NOT NULL UNIQUE,
   description VARCHAR(255) DEFAULT '',
   icon VARCHAR(50) DEFAULT 'package',
+  image_url TEXT,
   sort_order INT DEFAULT 0,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT fk_categories_parent FOREIGN KEY (parent_id) REFERENCES categories(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS products (
@@ -258,6 +261,19 @@ CREATE TABLE IF NOT EXISTS completed_projects (
   published TINYINT(1) DEFAULT 1,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_completed_projects_category FOREIGN KEY (category_id) REFERENCES project_categories(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS monthly_reports (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  month_key VARCHAR(20) NOT NULL UNIQUE,
+  total_revenue DECIMAL(12,2) DEFAULT 0,
+  gross_profit DECIMAL(12,2) DEFAULT 0,
+  expenses DECIMAL(12,2) DEFAULT 0,
+  net_profit DECIMAL(12,2) DEFAULT 0,
+  orders_count INT DEFAULT 0,
+  pos_sales_count INT DEFAULT 0,
+  notes TEXT,
+  saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS activity_logs (

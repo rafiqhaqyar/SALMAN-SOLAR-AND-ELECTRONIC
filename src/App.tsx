@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { Area, AreaChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import QRCode from 'qrcode';
 import {
   ArrowRight,
@@ -8,6 +8,7 @@ import {
   BatteryCharging,
   Box,
   Briefcase,
+  Calculator,
   Calendar,
   CheckCircle2,
   ChevronDown,
@@ -16,6 +17,7 @@ import {
   Database,
   Download,
   Fan,
+  FileSpreadsheet,
   Film,
   FolderPlus,
   Grid2X2,
@@ -43,6 +45,7 @@ import {
   ShoppingCart,
   Sun,
   Trash2,
+  TrendingUp,
   Truck,
   Tv,
   Upload,
@@ -55,11 +58,15 @@ import {
 
 type Category = {
   id: number;
+  parent_id?: number | null;
+  parent_name?: string | null;
   name: string;
   slug: string;
   description?: string;
   icon?: string;
+  image_url?: string;
   sort_order?: number;
+  direct_count?: number;
   product_count?: number;
 };
 
@@ -70,6 +77,7 @@ type Product = {
   category_id: number | null;
   category: string;
   category_slug: string;
+  category_parent_id?: number | null;
   brand: string;
   model: string;
   sku: string;
@@ -199,7 +207,31 @@ const uploadMediaFiles = async (files: FileList | File[]) => {
 
 const money = (n: number) => `Rs ${Math.round(n || 0).toLocaleString('en-PK')}`;
 
-const cleanWhatsapp = (num?: string) => (num || '+923001234567').replace(/[^0-9]/g, '');
+const cleanWhatsapp = (num?: string) => {
+  const digits = (num || '03052617230').replace(/[^0-9]/g, '');
+  if (digits.startsWith('03') && digits.length === 11) return '92' + digits.slice(1);
+  return digits || '923052617230';
+};
+
+const cleanTel = (num?: string) => {
+  const cleaned = (num || '03052617230').replace(/[^\d+]/g, '');
+  return cleaned || '03052617230';
+};
+
+const formatPakPhone = (raw: string) => {
+  let clean = raw.replace(/[^\d+]/g, '');
+  if (clean.includes('+')) {
+    clean = (clean.startsWith('+') ? '+' : '') + clean.replace(/\+/g, '');
+  }
+  return clean.startsWith('+') ? clean.slice(0, 13) : clean.slice(0, 11);
+};
+
+const validatePakPhone = (phone: string, required = true): string => {
+  const val = phone.trim();
+  if (!val) return required ? 'Phone number is required' : '';
+  if (/^03\d{9}$/.test(val) || /^\+923\d{9}$/.test(val)) return '';
+  return 'Enter a valid Pakistani number starting with 03 (11 digits) or +923 (e.g. +923229594616).';
+};
 
 function BrandLogo({
   settings,
@@ -232,16 +264,50 @@ function BrandLogo({
   );
 }
 
-function Header({ cartCount, settings }: { cartCount: number; settings: SiteSettings }) {
+function Header({
+  cartCount,
+  settings,
+  categories
+}: {
+  cartCount: number;
+  settings: SiteSettings;
+  categories: Category[];
+}) {
   const [open, setOpen] = useState(false);
+  const [dropOpen, setDropOpen] = useState(false);
   const loc = useLocation();
-  useEffect(() => setOpen(false), [loc.pathname]);
+  useEffect(() => {
+    setOpen(false);
+    setDropOpen(false);
+  }, [loc.pathname, loc.search]);
+
+  const topCategories = useMemo(() => categories.filter((c) => !c.parent_id), [categories]);
+  const childrenOf = useCallback(
+    (parentId: number) => categories.filter((c) => c.parent_id === parentId),
+    [categories]
+  );
+
   return (
     <>
       <header className="topbar">
         <div className="container topbar-inner">
-          <span>
-            <Phone size={14} /> {settings.phone || '+92 300 1234567'}
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+            <a
+              href={`tel:${cleanTel(settings.phone)}`}
+              style={{ color: 'inherit', display: 'inline-flex', alignItems: 'center', gap: 6, textDecoration: 'none' }}
+            >
+              <Phone size={14} /> Call: {settings.phone || '03052617230'}
+            </a>
+            <a
+              href={`https://wa.me/${cleanWhatsapp(settings.whatsapp || settings.phone)}?text=${encodeURIComponent(
+                'Hello, I am interested in your solar and electronics products. Please share details.'
+              )}`}
+              target="_blank"
+              rel="noreferrer"
+              style={{ color: '#86efac', display: 'inline-flex', alignItems: 'center', gap: 5, textDecoration: 'none', fontWeight: 700 }}
+            >
+              WhatsApp: {settings.phone || '03052617230'}
+            </a>
           </span>
           <span>Mon-Sat: 9:00 AM - 8:00 PM</span>
         </div>
@@ -257,9 +323,66 @@ function Header({ cartCount, settings }: { cartCount: number; settings: SiteSett
           <div className={`nav-links ${open ? 'open' : ''}`}>
             <Link to="/">Home</Link>
             <Link to="/about">About</Link>
-            <Link to="/products">
-              Products <ChevronDown size={13} />
-            </Link>
+            <div
+              className={`nav-dropdown ${dropOpen ? 'open' : ''}`}
+              onMouseEnter={() => setDropOpen(true)}
+              onMouseLeave={() => setDropOpen(false)}
+            >
+              <div className="nav-drop-trigger">
+                <Link to="/products">Products</Link>
+                <button
+                  type="button"
+                  className="nav-drop-caret"
+                  aria-label="Toggle product categories"
+                  onClick={() => setDropOpen((v) => !v)}
+                >
+                  <ChevronDown size={14} />
+                </button>
+              </div>
+              <div className="nav-drop-menu">
+                <Link className="nav-drop-all" to="/products">
+                  <Grid2X2 size={15} /> All Solar &amp; Electronic Products
+                </Link>
+                <div className="nav-drop-cols">
+                  {topCategories.map((cat) => {
+                    const subs = childrenOf(cat.id);
+                    return (
+                      <div key={cat.id} className="nav-drop-group">
+                        <Link
+                          className="nav-drop-item"
+                          to={`/products?category=${encodeURIComponent(cat.slug)}`}
+                        >
+                          {cat.image_url ? (
+                            <img src={cat.image_url} alt={cat.name} className="cat-mini-img" />
+                          ) : (
+                            <CategoryIcon name={cat.icon} size={15} />
+                          )}
+                          <span>{cat.name}</span>
+                        </Link>
+                        {subs.length > 0 && (
+                          <div className="nav-drop-subs">
+                            {subs.map((sub) => (
+                              <Link
+                                key={sub.id}
+                                className="nav-drop-sub"
+                                to={`/products?category=${encodeURIComponent(sub.slug)}`}
+                              >
+                                {sub.image_url ? (
+                                  <img src={sub.image_url} alt={sub.name} className="cat-mini-img" />
+                                ) : (
+                                  <CategoryIcon name={sub.icon} size={13} />
+                                )}
+                                <span>{sub.name}</span>
+                              </Link>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
             <Link to="/services">Installation</Link>
             <Link to="/projects">Projects</Link>
             <Link to="/contact">Contact</Link>
@@ -268,9 +391,6 @@ function Header({ cartCount, settings }: { cartCount: number; settings: SiteSett
             <Link to="/cart" className="icon-btn cart-icon">
               <ShoppingCart />
               <b>{cartCount}</b>
-            </Link>
-            <Link className="admin-link" to="/admin/login">
-              Admin
             </Link>
           </div>
         </div>
@@ -298,7 +418,19 @@ function Footer({ settings }: { settings: SiteSettings }) {
         </div>
         <div>
           <h4>Contact</h4>
-          <p>{settings.phone || '+92 300 1234567'}</p>
+          <a href={`tel:${cleanTel(settings.phone)}`} style={{ display: 'block', marginBottom: 6 }}>
+            Call: {settings.phone || '03052617230'}
+          </a>
+          <a
+            href={`https://wa.me/${cleanWhatsapp(settings.whatsapp || settings.phone)}?text=${encodeURIComponent(
+              'Hello, I would like to inquire about your solar and electronics products.'
+            )}`}
+            target="_blank"
+            rel="noreferrer"
+            style={{ display: 'block', marginBottom: 6 }}
+          >
+            WhatsApp: {settings.phone || '03052617230'}
+          </a>
           <p>{settings.email || 'sales@salmanelectronics.pk'}</p>
           <p>{settings.address || 'Main Market, Pakistan'}</p>
         </div>
@@ -322,10 +454,11 @@ function WhatsApp({ settings }: { settings: SiteSettings }) {
   return (
     <a
       className="whatsapp"
-      href={`https://wa.me/${cleanWhatsapp(settings.whatsapp)}?text=${text}`}
+      href={`https://wa.me/${cleanWhatsapp(settings.whatsapp || settings.phone)}?text=${text}`}
       target="_blank"
       rel="noreferrer"
       aria-label="WhatsApp"
+      title={`Chat on WhatsApp (${settings.phone || '03052617230'})`}
     >
       <Phone />
     </a>
@@ -343,6 +476,7 @@ function ProductCard({
 }) {
   const price = p.discount_price || p.selling_price;
   const hasVideo = (p.videos || []).length > 0;
+  const picCount = (p.images || []).length;
   return (
     <article className="product-card">
       <Link className="product-media" to={`/products/${p.slug}`}>
@@ -353,6 +487,7 @@ function ProductCard({
             <Play size={11} /> Video
           </span>
         )}
+        {picCount > 1 && <span className="proj-pic-count">{picCount} photos</span>}
       </Link>
       <div className="product-body">
         <small>{p.category || p.brand || 'General'}</small>
@@ -462,21 +597,45 @@ function Home({
             </Link>
           </div>
           <div className="category-grid">
-            {categories.map((c) => (
-              <Link
-                className="category"
-                key={c.id}
-                to={`/products?category=${encodeURIComponent(c.slug)}`}
-              >
-                <div className="category-icon">
-                  <CategoryIcon name={c.icon} size={22} />
-                </div>
-                <strong>{c.name}</strong>
-                <span>
-                  {c.description || `${c.product_count ?? 0} products`} <ArrowRight size={14} />
-                </span>
-              </Link>
-            ))}
+            {categories
+              .filter((c) => !c.parent_id)
+              .map((c) => {
+                const subs = categories.filter((s) => s.parent_id === c.id);
+                return (
+                  <div className="category-card-wrap" key={c.id}>
+                    <Link
+                      className="category"
+                      to={`/products?category=${encodeURIComponent(c.slug)}`}
+                    >
+                      <div className="category-icon">
+                        {c.image_url ? (
+                          <img src={c.image_url} alt={c.name} className="cat-card-img" />
+                        ) : (
+                          <CategoryIcon name={c.icon} size={22} />
+                        )}
+                      </div>
+                      <strong>{c.name}</strong>
+                      <span>
+                        {c.description || `${c.product_count ?? 0} products`} <ArrowRight size={14} />
+                      </span>
+                    </Link>
+                    {subs.length > 0 && (
+                      <div className="home-sub-chips">
+                        {subs.map((sub) => (
+                          <Link
+                            key={sub.id}
+                            className="home-sub-chip"
+                            to={`/products?category=${encodeURIComponent(sub.slug)}`}
+                          >
+                            {sub.image_url && <img src={sub.image_url} alt={sub.name} />}
+                            <span>{sub.name}</span>
+                          </Link>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
           </div>
         </div>
       </section>
@@ -550,9 +709,24 @@ function Home({
             <span>Have a project in mind?</span>
             <h2>Get a custom solar solution today.</h2>
           </div>
-          <Link className="btn btn-white btn-lg" to="/contact">
-            Talk to an expert <ArrowRight size={18} />
-          </Link>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <a className="btn btn-white btn-lg" href={`tel:${cleanTel(settings.phone)}`}>
+              <Phone size={18} /> Call {settings.phone || '03052617230'}
+            </a>
+            <a
+              className="btn btn-whatsapp btn-lg"
+              href={`https://wa.me/${cleanWhatsapp(settings.whatsapp || settings.phone)}?text=${encodeURIComponent(
+                'Hello, I want to discuss solar and electronics products.'
+              )}`}
+              target="_blank"
+              rel="noreferrer"
+            >
+              WhatsApp Us
+            </a>
+            <Link className="btn btn-white btn-lg" to="/contact">
+              Contact Form <ArrowRight size={18} />
+            </Link>
+          </div>
         </div>
       </section>
     </>
@@ -591,22 +765,40 @@ function Products({
     [categories, selectedCategory]
   );
 
-  const filtered = useMemo(
-    () =>
-      products.filter((p) => {
-        const matchesCat =
-          selectedCategory === 'All' ||
-          p.category_slug === selectedCategory ||
-          p.category === selectedCategory;
-        const matchesSearch =
-          !search ||
-          `${p.name} ${p.brand} ${p.sku} ${p.category}`
-            .toLowerCase()
-            .includes(search.toLowerCase());
-        return matchesCat && matchesSearch;
-      }),
-    [products, selectedCategory, search]
-  );
+  const [expandedParents, setExpandedParents] = useState<Record<number, boolean>>({});
+  const toggleExpand = (id: number) =>
+    setExpandedParents((prev) => ({ ...prev, [id]: !prev[id] }));
+
+  useEffect(() => {
+    // Auto-expand electronic devices parent or the active category's parent
+    const next: Record<number, boolean> = {};
+    categories.forEach((c) => {
+      if (!c.parent_id && categories.some((s) => s.parent_id === c.id)) {
+        next[c.id] = true;
+      }
+    });
+    setExpandedParents((prev) => ({ ...next, ...prev }));
+  }, [categories]);
+
+  const filtered = useMemo(() => {
+    const activeCatId = activeCategoryObj?.id ?? null;
+    const childIds = activeCatId
+      ? categories.filter((c) => c.parent_id === activeCatId).map((c) => c.id)
+      : [];
+    return products.filter((p) => {
+      const matchesCat =
+        selectedCategory === 'All' ||
+        p.category_slug === selectedCategory ||
+        p.category === selectedCategory ||
+        (activeCatId !== null && (p.category_id === activeCatId || childIds.includes(p.category_id || -1)));
+      const matchesSearch =
+        !search ||
+        `${p.name} ${p.brand} ${p.sku} ${p.category}`.toLowerCase().includes(search.toLowerCase());
+      return matchesCat && matchesSearch;
+    });
+  }, [products, categories, selectedCategory, activeCategoryObj, search]);
+
+  const topCategories = useMemo(() => categories.filter((c) => !c.parent_id), [categories]);
 
   return (
     <main>
@@ -635,22 +827,71 @@ function Products({
                 </span>
                 <span className="cat-count">{products.length}</span>
               </button>
-              {categories.map((c) => {
+              {topCategories.map((c) => {
                 const isActive = selectedCategory === c.slug || selectedCategory === c.name;
-                const count = products.filter((p) => p.category_id === c.id).length;
+                const subs = categories.filter((s) => s.parent_id === c.id);
+                const subIds = subs.map((s) => s.id);
+                const count = products.filter(
+                  (p) => p.category_id === c.id || subIds.includes(p.category_id || -1)
+                ).length;
+                const isOpen = !!expandedParents[c.id];
                 return (
-                  <button
-                    type="button"
-                    key={c.id}
-                    className={`cat-side-btn ${isActive ? 'active' : ''}`}
-                    onClick={() => chooseCategory(c.slug)}
-                  >
-                    <span className="cat-side-label">
-                      <CategoryIcon name={c.icon} size={16} />
-                      <span>{c.name}</span>
-                    </span>
-                    <span className="cat-count">{count}</span>
-                  </button>
+                  <div key={c.id} className="cat-side-group">
+                    <div className={`cat-side-row ${isActive ? 'active' : ''}`}>
+                      <button
+                        type="button"
+                        className={`cat-side-btn ${isActive ? 'active' : ''}`}
+                        onClick={() => chooseCategory(c.slug)}
+                      >
+                        <span className="cat-side-label">
+                          {c.image_url ? (
+                            <img src={c.image_url} alt={c.name} className="cat-mini-img" />
+                          ) : (
+                            <CategoryIcon name={c.icon} size={16} />
+                          )}
+                          <span>{c.name}</span>
+                        </span>
+                        <span className="cat-count">{count}</span>
+                      </button>
+                      {subs.length > 0 && (
+                        <button
+                          type="button"
+                          className={`cat-expand-btn ${isOpen ? 'open' : ''}`}
+                          onClick={() => toggleExpand(c.id)}
+                          aria-label={`Toggle ${c.name} subcategories`}
+                        >
+                          <ChevronDown size={14} />
+                        </button>
+                      )}
+                    </div>
+                    {subs.length > 0 && isOpen && (
+                      <div className="cat-sub-list">
+                        {subs.map((sub) => {
+                          const subActive =
+                            selectedCategory === sub.slug || selectedCategory === sub.name;
+                          const subCount = products.filter((p) => p.category_id === sub.id).length;
+                          return (
+                            <button
+                              type="button"
+                              key={sub.id}
+                              className={`cat-side-btn cat-sub-btn ${subActive ? 'active' : ''}`}
+                              onClick={() => chooseCategory(sub.slug)}
+                            >
+                              <span className="cat-side-label">
+                                {sub.image_url ? (
+                                  <img src={sub.image_url} alt={sub.name} className="cat-mini-img" />
+                                ) : (
+                                  <CategoryIcon name={sub.icon} size={14} />
+                                )}
+                                <span>{sub.name}</span>
+                              </span>
+                              <span className="cat-count">{subCount}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -817,7 +1058,9 @@ function InstallationPage({ settings }: { settings: SiteSettings }) {
   const [selectedCat, setSelectedCat] = useState('All');
   const [lightbox, setLightbox] = useState<InstallationItem | null>(null);
   const [capacity, setCapacity] = useState('8 Solar Panels (4.4 kW)');
+  const [phoneInput, setPhoneInput] = useState('');
   const [submitted, setSubmitted] = useState('');
+  const [reqError, setReqError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const formRef = useRef<HTMLDivElement | null>(null);
 
@@ -852,24 +1095,34 @@ function InstallationPage({ settings }: { settings: SiteSettings }) {
 
   const submitRequest = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const formEl = e.currentTarget;
+    const phoneErr = validatePakPhone(phoneInput, true);
+    if (phoneErr) {
+      setReqError(phoneErr);
+      return;
+    }
     setSubmitting(true);
     setSubmitted('');
-    const f = new FormData(e.currentTarget);
+    setReqError('');
+    const f = new FormData(formEl);
     try {
-      await api('/api/installations', {
+      const res = await api('/api/installations', {
         method: 'POST',
         body: JSON.stringify({
           name: f.get('name'),
-          phone: f.get('phone'),
+          phone: phoneInput,
           address: f.get('address'),
           capacity,
           details: f.get('details')
         })
       });
-      e.currentTarget.reset();
+      formEl.reset();
+      setPhoneInput('');
       setSubmitted(
-        'Your installation request has been received! Our solar engineering team will contact you shortly.'
+        `Your installation form was submitted successfully! (Request #INST-${res.id}) Our solar engineering team will contact you shortly.`
       );
+    } catch (err: any) {
+      setReqError(err.message || 'Could not submit your installation request. Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -1031,8 +1284,13 @@ function InstallationPage({ settings }: { settings: SiteSettings }) {
           <form className="inquiry-form install-request-box" onSubmit={submitRequest}>
             <h3>Installation Request Form</h3>
             {submitted && (
-              <div className="form-success">
-                <CheckCircle2 size={18} /> {submitted}
+              <div className="form-success" role="status">
+                <CheckCircle2 size={18} /> <span>{submitted}</span>
+              </div>
+            )}
+            {reqError && (
+              <div className="form-error" role="alert">
+                {reqError}
               </div>
             )}
             <div className="form-grid">
@@ -1042,7 +1300,14 @@ function InstallationPage({ settings }: { settings: SiteSettings }) {
               </label>
               <label>
                 Phone / WhatsApp
-                <input name="phone" required placeholder="+92 300 ..." />
+                <input
+                  name="phone"
+                  type="tel"
+                  required
+                  value={phoneInput}
+                  onChange={(e) => setPhoneInput(formatPakPhone(e.target.value))}
+                  placeholder="03XXXXXXXXX or +923229594616"
+                />
               </label>
               <label>
                 City / Address
@@ -1429,12 +1694,18 @@ function Checkout({
   settings: SiteSettings;
 }) {
   const [done, setDone] = useState<any>(null);
+  const [phoneInput, setPhoneInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const deliveryFee = Number(settings.delivery || 500);
   const subtotal = cart.reduce((s, i) => s + (i.discount_price || i.selling_price) * i.quantity, 0);
   const submit = async (e: any) => {
     e.preventDefault();
+    const phoneErr = validatePakPhone(phoneInput, true);
+    if (phoneErr) {
+      setError(phoneErr);
+      return;
+    }
     setLoading(true);
     setError('');
     const f = new FormData(e.currentTarget);
@@ -1443,7 +1714,7 @@ function Checkout({
         method: 'POST',
         body: JSON.stringify({
           customer_name: f.get('name'),
-          phone: f.get('phone'),
+          phone: phoneInput,
           email: f.get('email'),
           address: f.get('address'),
           payment_method: f.get('payment'),
@@ -1480,7 +1751,7 @@ function Checkout({
             <div><span>Order Number</span><strong>{done.orderNumber}</strong></div>
             <div><span>Date &amp; Time</span><strong>{now.toLocaleDateString()} · {now.toLocaleTimeString()}</strong></div>
             <div><span>Total Bill</span><strong>{money(done.total)}</strong></div>
-            <div><span>Shop Phone</span><strong>{settings.phone || '+92 300 1234567'}</strong></div>
+            <div><span>Shop Phone</span><strong>{settings.phone || '03052617230'}</strong></div>
             <div><span>Shop Email</span><strong>{settings.email || 'sales@salmanelectronics.pk'}</strong></div>
           </div>
           <Link className="btn btn-primary" to="/" style={{ marginTop: 18 }}>
@@ -1509,7 +1780,14 @@ function Checkout({
               </label>
               <label>
                 Phone number
-                <input name="phone" required />
+                <input
+                  name="phone"
+                  type="tel"
+                  required
+                  value={phoneInput}
+                  onChange={(e) => setPhoneInput(formatPakPhone(e.target.value))}
+                  placeholder="03XXXXXXXXX or +923229594616"
+                />
               </label>
               <label>
                 Email (optional)
@@ -1558,7 +1836,7 @@ function Checkout({
   );
 }
 
-function SimplePage({ kind }: { kind: string }) {
+function SimplePage({ kind, settings }: { kind: string; settings?: SiteSettings }) {
   const content: any = {
     about: [
       'About Salman',
@@ -1577,21 +1855,33 @@ function SimplePage({ kind }: { kind: string }) {
     ]
   };
   const [title, sub, copy] = content[kind];
+  const [phoneInput, setPhoneInput] = useState('');
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
   const submit = async (e: any) => {
     e.preventDefault();
-    const f = new FormData(e.currentTarget);
+    const formEl = e.currentTarget;
+    const phoneErr = validatePakPhone(phoneInput, true);
+    if (phoneErr) {
+      setErr(phoneErr);
+      return;
+    }
+    setErr('');
+    setMsg('');
+    const f = new FormData(formEl);
     await api('/api/orders', {
       method: 'POST',
       body: JSON.stringify({
         customer_name: f.get('name'),
-        phone: f.get('phone'),
+        phone: phoneInput,
         address: f.get('address'),
         notes: f.get('details'),
         items: []
       })
     });
-    e.currentTarget.reset();
-    alert('Message submitted.');
+    formEl.reset();
+    setPhoneInput('');
+    setMsg('Your inquiry has been submitted successfully! We will contact you shortly.');
   };
   return (
     <main>
@@ -1606,6 +1896,47 @@ function SimplePage({ kind }: { kind: string }) {
           <div>
             <h2>{title}</h2>
             <p>{copy}</p>
+            {kind === 'contact' && (
+              <div
+                style={{
+                  display: 'flex',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  padding: '16px 18px',
+                  borderRadius: 10,
+                  background: '#f0fdf4',
+                  border: '1px solid #bbf7d0',
+                  marginBottom: 20
+                }}
+              >
+                <div style={{ flex: '1 1 220px' }}>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: '#166534', textTransform: 'uppercase' }}>
+                    Direct Call &amp; WhatsApp
+                  </div>
+                  <strong style={{ fontSize: 20, color: '#0f172a' }}>
+                    {settings?.phone || '03052617230'}
+                  </strong>
+                  <div style={{ fontSize: 13, color: '#475569', marginTop: 2 }}>
+                    {settings?.address || 'Main Market, Pakistan'} ·{' '}
+                    {settings?.email || 'sales@salmanelectronics.pk'}
+                  </div>
+                </div>
+                <a className="btn btn-primary" href={`tel:${cleanTel(settings?.phone)}`}>
+                  <Phone size={16} /> Call Now
+                </a>
+                <a
+                  className="btn btn-whatsapp"
+                  href={`https://wa.me/${cleanWhatsapp(settings?.whatsapp || settings?.phone)}?text=${encodeURIComponent(
+                    'Hello, I am contacting you from your website regarding solar and electronics products.'
+                  )}`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <Phone size={16} /> WhatsApp Chat
+                </a>
+              </div>
+            )}
             {kind === 'about' && (
               <div className="stats">
                 <div>
@@ -1624,6 +1955,8 @@ function SimplePage({ kind }: { kind: string }) {
             )}
             <form className="inquiry-form" onSubmit={submit}>
               <h3>{kind === 'contact' ? 'Send a message' : 'Quick inquiry'}</h3>
+              {msg && <div className="form-success"><CheckCircle2 size={16} /> <span>{msg}</span></div>}
+              {err && <div className="form-error">{err}</div>}
               <div className="form-grid">
                 <label>
                   Name
@@ -1631,7 +1964,14 @@ function SimplePage({ kind }: { kind: string }) {
                 </label>
                 <label>
                   Phone
-                  <input name="phone" required />
+                  <input
+                    name="phone"
+                    type="tel"
+                    required
+                    value={phoneInput}
+                    onChange={(e) => setPhoneInput(formatPakPhone(e.target.value))}
+                    placeholder="03XXXXXXXXX or +923229594616"
+                  />
                 </label>
                 {kind === 'contact' && (
                   <label>
@@ -1685,6 +2025,9 @@ function AdminLogin({ settings }: { settings: SiteSettings }) {
         body: JSON.stringify({ email: f.get('email'), password: f.get('password') })
       });
       localStorage.setItem('admin_token', r.token);
+      if (r.user) {
+        localStorage.setItem('admin_user', JSON.stringify(r.user));
+      }
       window.location.assign('/admin');
     } catch (x: any) {
       setError(x?.message || 'Unable to sign in. Check the server and try again.');
@@ -1698,8 +2041,8 @@ function AdminLogin({ settings }: { settings: SiteSettings }) {
         <div className="brand login-brand">
           <BrandLogo settings={settings} subtitleOverride="Administration" />
         </div>
-        <h1>Admin Login</h1>
-        <p>Sign in to manage the business.</p>
+        <h1>Staff & Admin Login</h1>
+        <p>Sign in as Admin or Editor to manage the store.</p>
         {error && (
           <div className="form-error" role="alert">
             {error}
@@ -1707,11 +2050,11 @@ function AdminLogin({ settings }: { settings: SiteSettings }) {
         )}
         <label>
           Email
-          <input name="email" type="email" defaultValue="admin@salmanelectronics.pk" required />
+          <input name="email" type="email" defaultValue="" placeholder="Enter admin or editor email" required />
         </label>
         <label>
           Password
-          <input name="password" type="password" defaultValue="" required />
+          <input name="password" type="password" defaultValue="" placeholder="Enter password" required />
         </label>
         <button className="btn btn-primary btn-lg full" disabled={loading}>
           {loading ? 'Signing in...' : 'Sign In'}
@@ -1722,6 +2065,17 @@ function AdminLogin({ settings }: { settings: SiteSettings }) {
   );
 }
 
+type AuthUser = {
+  id: number;
+  name: string;
+  email: string;
+  role: string;
+  role_id?: number;
+  active?: number;
+};
+
+const EDITOR_ALLOWED_TABS = new Set(['Products', 'Projects', 'Installations', 'Account']);
+
 function Admin({
   settings,
   onDataChange
@@ -1731,21 +2085,41 @@ function Admin({
 }) {
   const nav = useNavigate();
   const [tab, setTab] = useState('Products');
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => {
+    try {
+      const saved = localStorage.getItem('admin_user');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
   const [data, setData] = useState<any>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [period, setPeriod] = useState('monthly');
   const [menu, setMenu] = useState(false);
 
+  const isAdmin = currentUser?.role === 'Super Admin';
+
   const loadAdminCatalog = useCallback(async () => {
-    const [d, p, c] = await Promise.all([
-      api(`/api/admin/dashboard?period=${period}`),
-      api('/api/admin/products'),
-      api('/api/admin/categories')
-    ]);
-    setData(d);
-    setProducts(p);
-    setCategories(c);
+    const me = await api('/api/auth/me');
+    setCurrentUser(me);
+    localStorage.setItem('admin_user', JSON.stringify(me));
+    if (me?.role === 'Super Admin') {
+      const [d, p, c] = await Promise.all([
+        api(`/api/admin/dashboard?period=${period}`),
+        api('/api/admin/products'),
+        api('/api/admin/categories')
+      ]);
+      setData(d);
+      setProducts(p);
+      setCategories(c);
+    } else {
+      const [p, c] = await Promise.all([api('/api/admin/products'), api('/api/admin/categories')]);
+      setData(null);
+      setProducts(p);
+      setCategories(c);
+    }
   }, [period]);
 
   useEffect(() => {
@@ -1756,6 +2130,12 @@ function Admin({
     loadAdminCatalog().catch(() => nav('/admin/login'));
   }, [nav, loadAdminCatalog]);
 
+  useEffect(() => {
+    if (currentUser && currentUser.role !== 'Super Admin' && !EDITOR_ALLOWED_TABS.has(tab)) {
+      setTab('Products');
+    }
+  }, [currentUser, tab]);
+
   const refreshAll = async () => {
     await loadAdminCatalog();
     onDataChange();
@@ -1763,10 +2143,11 @@ function Admin({
 
   const logout = () => {
     localStorage.removeItem('admin_token');
+    localStorage.removeItem('admin_user');
     nav('/admin/login');
   };
 
-  const navItems = [
+  const allNavItems = [
     ['Overview', BarChart3],
     ['Products', Package],
     ['Projects', Briefcase],
@@ -1779,8 +2160,15 @@ function Admin({
     ['Expenses', BarChart3],
     ['QR Code', QrCode],
     ['Settings', Settings],
-    ['Backup', Database]
+    ['Backup', Database],
+    ['Account', ShieldCheck]
   ];
+
+  const navItems = currentUser
+    ? isAdmin
+      ? allNavItems
+      : allNavItems.filter(([name]) => EDITOR_ALLOWED_TABS.has(String(name)))
+    : allNavItems.filter(([name]) => EDITOR_ALLOWED_TABS.has(String(name)));
 
   return (
     <div className="admin-shell">
@@ -1812,31 +2200,46 @@ function Admin({
             <Menu />
           </button>
           <div>
-            <small>Super Admin</small>
+            <small>
+              {currentUser ? `${currentUser.name} (${currentUser.role || 'Staff'})` : 'Loading...'}
+            </small>
             <strong>{tab}</strong>
           </div>
           <div className="admin-top-actions">
-            <button className="btn btn-soft btn-sm" onClick={() => setTab('Settings')}>
-              <Settings size={15} /> Settings
+            <button className="btn btn-soft btn-sm" onClick={() => setTab('Account')}>
+              <ShieldCheck size={15} /> Account
             </button>
-            <button className="btn btn-soft btn-sm" onClick={() => setTab('QR Code')}>
-              <QrCode size={15} /> Print QR
-            </button>
+            {isAdmin && (
+              <>
+                <button className="btn btn-soft btn-sm" onClick={() => setTab('Settings')}>
+                  <Settings size={15} /> Settings
+                </button>
+                <button className="btn btn-soft btn-sm" onClick={() => setTab('QR Code')}>
+                  <QrCode size={15} /> Print QR
+                </button>
+              </>
+            )}
             <Link className="btn btn-soft btn-sm" to="/">
               View Website
             </Link>
           </div>
         </header>
-        {tab === 'Overview' && data && (
-          <Overview data={data} period={period} setPeriod={setPeriod} />
+        {isAdmin && tab === 'Overview' && data && (
+          <Overview
+            data={data}
+            period={period}
+            setPeriod={setPeriod}
+            settings={settings}
+            onCleaned={refreshAll}
+          />
         )}
         {tab === 'Products' && (
           <AdminProducts products={products} categories={categories} refresh={refreshAll} />
         )}
         {tab === 'Projects' && <AdminProjects />}
         {tab === 'Installations' && <AdminInstallations />}
-        {tab === 'QR Code' && <AdminQR settings={settings} />}
-        {tab === 'POS' && (
+        {isAdmin && tab === 'QR Code' && <AdminQR settings={settings} />}
+        {isAdmin && tab === 'POS' && (
           <AdminPOS
             products={products}
             categories={categories}
@@ -1844,36 +2247,45 @@ function Admin({
             refresh={refreshAll}
           />
         )}
-        {tab === 'Inventory' && (
+        {isAdmin && tab === 'Inventory' && (
           <AdminInventory categories={categories} refreshCatalog={refreshAll} />
         )}
-        {tab === 'Orders' && <AdminOrders />}
-        {tab === 'Customers' && <AdminCustomers />}
-        {tab === 'Expenses' && <AdminExpenses />}
-        {tab === 'Settings' && (
+        {isAdmin && tab === 'Orders' && <AdminOrders />}
+        {isAdmin && tab === 'Customers' && <AdminCustomers />}
+        {isAdmin && tab === 'Expenses' && <AdminExpenses />}
+        {isAdmin && tab === 'Settings' && (
           <AdminSettings
             onSaved={onDataChange}
             onOpenQR={() => setTab('QR Code')}
             onOpenBackup={() => setTab('Backup')}
           />
         )}
-        {tab === 'Backup' && <AdminBackup onRestored={refreshAll} />}
-        {tab === 'Suppliers' && <AdminPlaceholder title={tab} />}
+        {isAdmin && tab === 'Backup' && <AdminBackup onRestored={refreshAll} />}
+        {isAdmin && tab === 'Suppliers' && (
+          <AdminSuppliers products={products} refreshCatalog={refreshAll} />
+        )}
+        {tab === 'Account' && currentUser && (
+          <AdminAccount
+            currentUser={currentUser}
+            onUserUpdated={(updated) => setCurrentUser(updated)}
+          />
+        )}
       </main>
     </div>
   );
 }
 
 function StatCards({ data }: { data: any }) {
+  const tm = data.thisMonth || {};
   const stats = [
-    ['Total Products', data.totalProducts, Package],
-    ['Customers', data.totalCustomers, Users],
-    ['Orders', data.totalOrders, ReceiptText],
-    ['Revenue', money(data.revenue), BarChart3],
+    ['Total Revenue', money(data.revenue), BarChart3],
+    ['Net Profit', money(data.netProfit), TrendingUp],
+    [`This Month (${tm.month || ''}) Rev`, money(tm.revenue), ReceiptText],
+    [`This Month Net Profit`, money(tm.netProfit), TrendingUp],
+    ['Expenses', money(data.expenses), CreditCard],
     ['Pending Orders', data.pendingOrders, Truck],
-    ['Available Stock', data.stock, Box],
-    ['Low Stock', data.lowStock, ShieldCheck],
-    ['Expenses', money(data.expenses), CreditCard]
+    ['Installation Requests', data.totalInstallations ?? 0, Zap],
+    ['Available Stock', data.stock, Box]
   ];
   return (
     <div className="stat-grid">
@@ -1895,38 +2307,470 @@ function StatCards({ data }: { data: any }) {
 function Overview({
   data,
   period,
-  setPeriod
+  setPeriod,
+  settings,
+  onCleaned
 }: {
   data: any;
   period: string;
   setPeriod: (p: string) => void;
+  settings: SiteSettings;
+  onCleaned: () => Promise<void>;
 }) {
+  const [savedReports, setSavedReports] = useState<any[]>([]);
+  const [reportMsg, setReportMsg] = useState('');
+  const [reportErr, setReportErr] = useState('');
+  const [savingReport, setSavingReport] = useState(false);
+  const [stockValuation, setStockValuation] = useState<any>(null);
+  const [calcLoading, setCalcLoading] = useState(false);
+  const [showItemValuation, setShowItemValuation] = useState(false);
+
+  const [showCleanBox, setShowCleanBox] = useState(false);
+  const [cleanOpts, setCleanOpts] = useState({
+    clearOrders: true,
+    clearSales: true,
+    clearExpenses: true,
+    clearReports: true,
+    clearInstallations: false
+  });
+  const [cleaning, setCleaning] = useState(false);
+
+  const loadReports = useCallback(() => {
+    api('/api/admin/reports/monthly').then(setSavedReports).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    loadReports();
+  }, [loadReports]);
+
+  const handleCleanOverview = async () => {
+    if (
+      !confirm(
+        'Are you sure you want to clean the selected Overview records? Available Stock, Stock Purchase Amount, Products, Categories, Customers, Projects & Settings will NOT be deleted.'
+      )
+    ) {
+      return;
+    }
+    setCleaning(true);
+    setReportMsg('');
+    setReportErr('');
+    try {
+      const res = await api('/api/admin/dashboard/clean', {
+        method: 'POST',
+        body: JSON.stringify(cleanOpts)
+      });
+      await onCleaned();
+      loadReports();
+      if (stockValuation) {
+        await calculateStockValuation();
+      }
+      setShowCleanBox(false);
+      setReportMsg(res.message || 'Overview records cleaned successfully! Stock amount preserved.');
+    } catch (err: any) {
+      setReportErr(err.message || 'Could not clean overview records');
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  const deleteSavedReport = async (id: number) => {
+    if (!confirm('Delete this saved monthly report?')) return;
+    await api(`/api/admin/reports/monthly/${id}`, { method: 'DELETE' });
+    loadReports();
+  };
+
+  const calculateStockValuation = async () => {
+    setCalcLoading(true);
+    try {
+      const res = await api('/api/admin/dashboard/stock-value');
+      setStockValuation(res);
+    } finally {
+      setCalcLoading(false);
+    }
+  };
+
+  const downloadValuationExcel = () => {
+    if (!stockValuation) return;
+    const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = [
+      [settings.company_name || 'Salman Solar & Electronics', 'Shop Stock Purchase Valuation'].map(esc).join(','),
+      ['Calculated At', new Date(stockValuation.calculatedAt).toLocaleString()].map(esc).join(','),
+      ['Total Products', stockValuation.totalProducts].map(esc).join(','),
+      ['Total Units in Stock', stockValuation.totalUnits].map(esc).join(','),
+      ['Total Stock Purchase Value (Rs)', stockValuation.totalPurchaseValue].map(esc).join(','),
+      [],
+      ['Category', 'Products', 'Units in Stock', 'Purchase Value (Rs)'].map(esc).join(','),
+      ...(stockValuation.byCategory || []).map((c: any) =>
+        [c.category, c.productCount, c.units, c.purchaseValue].map(esc).join(',')
+      ),
+      [],
+      ['Product', 'Category', 'SKU', 'Stock', 'Unit Purchase Price (Rs)', 'Total Purchase Amount (Rs)'].map(esc).join(','),
+      ...(stockValuation.items || []).map((i: any) =>
+        [i.name, i.category, i.sku || '-', i.stock, i.purchase_price, i.purchase_total].map(esc).join(',')
+      )
+    ];
+    const blob = new Blob(['\uFEFF' + rows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `salman-stock-purchase-value-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const saveMonthlyReport = async () => {
+    setSavingReport(true);
+    setReportMsg('');
+    try {
+      const tm = data.thisMonth || {};
+      const res = await api('/api/admin/reports/monthly', {
+        method: 'POST',
+        body: JSON.stringify({
+          month_key: tm.month || data.currentMonth,
+          total_revenue: tm.revenue || 0,
+          gross_profit: tm.grossProfit || 0,
+          expenses: tm.expenses || 0,
+          net_profit: tm.netProfit || 0,
+          orders_count: tm.ordersCount || 0,
+          pos_sales_count: tm.posSalesCount || 0,
+          notes: `Saved from Overview (${period} view)`
+        })
+      });
+      setReportMsg(res.message || 'Monthly report saved!');
+      loadReports();
+    } finally {
+      setSavingReport(false);
+    }
+  };
+
+  const downloadExcelSheet = () => {
+    const csvEscape = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const tm = data.thisMonth || {};
+    const lines: string[] = [
+      [settings.company_name || 'Salman Solar & Electronics', 'Monthly Profit & Revenue Report'].map(csvEscape).join(','),
+      ['Generated At', new Date().toLocaleString()].map(csvEscape).join(','),
+      [],
+      ['Current Month Summary', tm.month || data.currentMonth].map(csvEscape).join(','),
+      ['Metric', 'Amount / Count'].map(csvEscape).join(','),
+      ['Monthly Revenue (Orders + POS)', tm.revenue || 0].map(csvEscape).join(','),
+      ['Monthly Gross Profit', tm.grossProfit || 0].map(csvEscape).join(','),
+      ['Monthly Expenses', tm.expenses || 0].map(csvEscape).join(','),
+      ['Monthly Net Profit', tm.netProfit || 0].map(csvEscape).join(','),
+      ['Completed Website Orders', tm.ordersCount || 0].map(csvEscape).join(','),
+      ['POS Counter Sales', tm.posSalesCount || 0].map(csvEscape).join(','),
+      [],
+      ['Monthly Sales & Profit Breakdown'].map(csvEscape).join(','),
+      ['Month', 'Total Sales (Rs)', 'Gross Profit (Rs)', 'Expenses (Rs)', 'Net Profit (Rs)'].map(csvEscape).join(','),
+      ...(data.chart || []).map((row: any) =>
+        [row.label, row.sales, row.grossProfit, row.expenses, row.profit].map(csvEscape).join(',')
+      ),
+      [],
+      ['Recent Orders'].map(csvEscape).join(','),
+      ['Order #', 'Customer', 'Source', 'Total (Rs)', 'Status'].map(csvEscape).join(','),
+      ...(data.recentOrders || []).map((o: any) =>
+        [o.order_number, o.customer_name || 'Guest', o.source, o.total, o.status].map(csvEscape).join(',')
+      )
+    ];
+
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
+      type: 'text/csv;charset=utf-8;'
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `salman-profit-report-${tm.month || 'monthly'}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setReportMsg('Excel report (.csv) downloaded successfully! Open it directly in Microsoft Excel.');
+  };
+
   return (
     <div className="admin-content">
-      <div className="admin-heading">
+      <div className="admin-heading no-print">
         <div>
-          <h1>Business Overview</h1>
-          <p>Live operational performance</p>
+          <h1>Business Overview &amp; Monthly Profit</h1>
+          <p>Automatic monthly revenue, gross profit, expenses, and net profit tracking</p>
         </div>
-        <select value={period} onChange={(e) => setPeriod(e.target.value)}>
-          <option value="daily">Daily</option>
-          <option value="weekly">Weekly</option>
-          <option value="monthly">Monthly</option>
-          <option value="yearly">Yearly</option>
-        </select>
+        <div className="admin-head-actions">
+          <select value={period} onChange={(e) => setPeriod(e.target.value)}>
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly">Monthly</option>
+            <option value="yearly">Yearly</option>
+          </select>
+          <button
+            type="button"
+            className="btn btn-soft"
+            disabled={savingReport}
+            onClick={saveMonthlyReport}
+          >
+            <Database size={15} /> {savingReport ? 'Saving...' : 'Save Monthly Report'}
+          </button>
+          <button type="button" className="btn btn-primary" onClick={downloadExcelSheet}>
+            <FileSpreadsheet size={15} /> Download Excel
+          </button>
+          <button type="button" className="btn btn-soft" onClick={() => window.print()}>
+            <Printer size={15} /> Print
+          </button>
+          <button
+            type="button"
+            className="btn btn-soft"
+            style={{ color: '#b83232' }}
+            onClick={() => {
+              setReportErr('');
+              setShowCleanBox((v) => !v);
+            }}
+          >
+            <Trash2 size={15} /> Clean Records
+          </button>
+        </div>
       </div>
+
+      {reportMsg && (
+        <div className="form-success no-print">
+          <CheckCircle2 size={16} /> <span>{reportMsg}</span>
+        </div>
+      )}
+      {reportErr && <div className="form-error no-print">{reportErr}</div>}
+
+      {showCleanBox && (
+        <div className="panel admin-form no-print" style={{ borderColor: '#f3caca' }}>
+          <div className="admin-form-head">
+            <h3>Clean Overview Records (Reset Test / Old Data)</h3>
+            <button type="button" className="icon-mini" onClick={() => setShowCleanBox(false)}>
+              <X size={16} />
+            </button>
+          </div>
+          <p className="qr-hint" style={{ marginTop: 0 }}>
+            Choose which Overview records to clear. Your{' '}
+            <strong>
+              Available Stock, Stock Purchase Amount, Products, Categories, Customers, Suppliers,
+              Projects, Logo &amp; Settings
+            </strong>{' '}
+            will remain 100% safe and untouched.
+          </p>
+          <div className="checkbox-row" style={{ marginTop: 12 }}>
+            <label className="check-label">
+              <input
+                type="checkbox"
+                checked={cleanOpts.clearOrders}
+                onChange={(e) => setCleanOpts((p) => ({ ...p, clearOrders: e.target.checked }))}
+              />
+              Website Orders
+            </label>
+            <label className="check-label">
+              <input
+                type="checkbox"
+                checked={cleanOpts.clearSales}
+                onChange={(e) => setCleanOpts((p) => ({ ...p, clearSales: e.target.checked }))}
+              />
+              POS Counter Sales
+            </label>
+            <label className="check-label">
+              <input
+                type="checkbox"
+                checked={cleanOpts.clearExpenses}
+                onChange={(e) => setCleanOpts((p) => ({ ...p, clearExpenses: e.target.checked }))}
+              />
+              Expenses
+            </label>
+            <label className="check-label">
+              <input
+                type="checkbox"
+                checked={cleanOpts.clearReports}
+                onChange={(e) => setCleanOpts((p) => ({ ...p, clearReports: e.target.checked }))}
+              />
+              Stored Monthly Reports
+            </label>
+            <label className="check-label">
+              <input
+                type="checkbox"
+                checked={cleanOpts.clearInstallations}
+                onChange={(e) =>
+                  setCleanOpts((p) => ({ ...p, clearInstallations: e.target.checked }))
+                }
+              />
+              Installation Requests
+            </label>
+          </div>
+          <div className="form-actions">
+            <button type="button" className="btn btn-soft" onClick={() => setShowCleanBox(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ background: '#b83232' }}
+              disabled={cleaning}
+              onClick={handleCleanOverview}
+            >
+              <Trash2 size={15} /> {cleaning ? 'Cleaning...' : 'Clean Selected Records'}
+            </button>
+          </div>
+        </div>
+      )}
+
       <StatCards data={data} />
+
+      <section className="panel valuation-panel" style={{ marginTop: 14 }}>
+        <div className="valuation-head">
+          <div>
+            <h3>Shop Stock Purchase Value (On-Demand)</h3>
+            <p>
+              Calculate the total purchase cost of all products currently in your shop stock whenever
+              you need it.
+            </p>
+          </div>
+          <div className="admin-head-actions no-print">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={calcLoading}
+              onClick={calculateStockValuation}
+            >
+              <Calculator size={16} />{' '}
+              {calcLoading
+                ? 'Calculating...'
+                : stockValuation
+                ? 'Recalculate Purchase Value'
+                : 'Calculate Stock Purchase Value'}
+            </button>
+            {stockValuation && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-soft"
+                  onClick={downloadValuationExcel}
+                >
+                  <FileSpreadsheet size={15} /> Export Excel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-soft"
+                  onClick={() => setStockValuation(null)}
+                >
+                  Hide
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {stockValuation && (
+          <div className="valuation-body">
+            <div className="valuation-summary">
+              <div className="valuation-highlight">
+                <small>Total Shop Stock in Purchase Price</small>
+                <strong>{money(stockValuation.totalPurchaseValue)}</strong>
+              </div>
+              <div className="valuation-stat">
+                <small>Total Units in Stock</small>
+                <strong>{stockValuation.totalUnits}</strong>
+              </div>
+              <div className="valuation-stat">
+                <small>Total Products</small>
+                <strong>{stockValuation.totalProducts}</strong>
+              </div>
+              <div className="valuation-stat">
+                <small>Calculated At</small>
+                <strong>{new Date(stockValuation.calculatedAt).toLocaleTimeString()}</strong>
+              </div>
+            </div>
+
+            <div className="table-wrap" style={{ marginTop: 12 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Category</th>
+                    <th>Products</th>
+                    <th>Units in Stock</th>
+                    <th>Total Purchase Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(stockValuation.byCategory || []).map((c: any) => (
+                    <tr key={c.category}>
+                      <td><strong>{c.category}</strong></td>
+                      <td>{c.productCount}</td>
+                      <td>{c.units}</td>
+                      <td><strong className="qty-plus">{money(c.purchaseValue)}</strong></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                className="text-btn no-print"
+                onClick={() => setShowItemValuation((v) => !v)}
+              >
+                {showItemValuation ? 'Hide Product-by-Product Breakdown' : 'Show Product-by-Product Breakdown'}
+              </button>
+            </div>
+
+            {showItemValuation && (
+              <div className="table-wrap" style={{ marginTop: 8 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Product</th>
+                      <th>Category</th>
+                      <th>Stock Qty</th>
+                      <th>Unit Purchase Price</th>
+                      <th>Total Purchase Value</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(stockValuation.items || []).map((item: any) => (
+                      <tr key={item.id}>
+                        <td><strong>{item.name}</strong></td>
+                        <td>{item.category}</td>
+                        <td>{item.stock}</td>
+                        <td>{money(item.purchase_price)}</td>
+                        <td><strong>{money(item.purchase_total)}</strong></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       <div className="dashboard-grid">
         <section className="panel chart-panel">
-          <h3>Sales trend</h3>
+          <h3>Monthly Sales &amp; Profit Indication</h3>
           <div className="chart">
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart data={data.chart || []}>
                 <CartesianGrid strokeDasharray="3 3" />
                 <XAxis dataKey="label" />
                 <YAxis />
-                <Tooltip />
-                <Area type="monotone" dataKey="value" stroke="#167447" fill="#d9eee2" />
+                <Tooltip formatter={(val: any) => money(Number(val || 0))} />
+                <Legend />
+                <Area
+                  type="monotone"
+                  dataKey="sales"
+                  name="Monthly Sales (Rs)"
+                  stroke="#167447"
+                  fill="#d9eee2"
+                  strokeWidth={2}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="profit"
+                  name="Net Profit (Rs)"
+                  stroke="#d97706"
+                  fill="#fef3c7"
+                  strokeWidth={2}
+                />
               </AreaChart>
             </ResponsiveContainer>
           </div>
@@ -1959,6 +2803,85 @@ function Overview({
           </div>
         </section>
       </div>
+
+      <div className="dashboard-grid" style={{ marginTop: 14 }}>
+        <section className="panel table-wrap">
+          <h3>Monthly Revenue &amp; Profit Summary</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>Month</th>
+                <th>Total Sales</th>
+                <th>Gross Profit</th>
+                <th>Expenses</th>
+                <th>Net Profit</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(data.chart || []).map((m: any) => (
+                <tr key={m.label}>
+                  <td><strong>{m.label}</strong></td>
+                  <td>{money(m.sales)}</td>
+                  <td>{money(m.grossProfit)}</td>
+                  <td>{money(m.expenses)}</td>
+                  <td>
+                    <strong className={m.profit >= 0 ? 'qty-plus' : 'qty-minus'}>
+                      {money(m.profit)}
+                    </strong>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+
+        <section className="panel table-wrap">
+          <h3>Stored Monthly Reports ({savedReports.length})</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>Month</th>
+                <th>Revenue</th>
+                <th>Expenses</th>
+                <th>Net Profit</th>
+                <th>Saved</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {savedReports.map((r) => (
+                <tr key={r.id}>
+                  <td><strong>{r.month_key}</strong></td>
+                  <td>{money(r.total_revenue)}</td>
+                  <td>{money(r.expenses)}</td>
+                  <td>
+                    <strong className={r.net_profit >= 0 ? 'qty-plus' : 'qty-minus'}>
+                      {money(r.net_profit)}
+                    </strong>
+                  </td>
+                  <td>{new Date(r.saved_at).toLocaleDateString()}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className="text-btn danger no-print"
+                      onClick={() => deleteSavedReport(r.id)}
+                    >
+                      Delete
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {savedReports.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="empty-cell">
+                    Click <strong>Save Monthly Report</strong> above to store a snapshot in MySQL.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </section>
+      </div>
     </div>
   );
 }
@@ -1976,8 +2899,11 @@ function AdminProducts({
   const [search, setSearch] = useState('');
 
   const [catForm, setCatForm] = useState<Partial<Category> | null>(null);
+  const [catImageUrl, setCatImageUrl] = useState('');
+  const [catUploadingImg, setCatUploadingImg] = useState(false);
   const [catError, setCatError] = useState('');
   const [catSaving, setCatSaving] = useState(false);
+  const [expandedCatIds, setExpandedCatIds] = useState<Record<number, boolean>>({});
 
   const [editing, setEditing] = useState<Partial<Product> | null>(null);
   const [images, setImages] = useState<string[]>([]);
@@ -1989,6 +2915,13 @@ function AdminProducts({
   const [prodError, setProdError] = useState('');
   const [prodSaving, setProdSaving] = useState(false);
 
+  // Quick Add Stock directly from Products list
+  const [restocking, setRestocking] = useState<Product | null>(null);
+  const [restockQty, setRestockQty] = useState(5);
+  const [restockNote, setRestockNote] = useState('');
+  const [restockMsg, setRestockMsg] = useState('');
+  const [restockingBusy, setRestockingBusy] = useState(false);
+
   const selectedCategoryObj = useMemo(
     () => (typeof selectedCat === 'number' ? categories.find((c) => c.id === selectedCat) || null : null),
     [categories, selectedCat]
@@ -1997,20 +2930,24 @@ function AdminProducts({
   const uncategorizedCount = useMemo(() => products.filter((p) => !p.category_id).length, [products]);
 
   const filteredProducts = useMemo(() => {
+    const childIds =
+      typeof selectedCat === 'number'
+        ? categories.filter((c) => c.parent_id === selectedCat).map((c) => c.id)
+        : [];
     return products.filter((p) => {
       const catMatch =
         selectedCat === 'all'
           ? true
           : selectedCat === 'uncategorized'
           ? !p.category_id
-          : p.category_id === selectedCat;
+          : p.category_id === selectedCat || childIds.includes(p.category_id || -1);
       const q = search.trim().toLowerCase();
       const searchMatch =
         !q ||
         `${p.name} ${p.brand} ${p.sku} ${p.model} ${p.category || ''}`.toLowerCase().includes(q);
       return catMatch && searchMatch;
     });
-  }, [products, selectedCat, search]);
+  }, [products, categories, selectedCat, search]);
 
   const openNewProduct = () => {
     setProdError('');
@@ -2030,11 +2967,41 @@ function AdminProducts({
 
   const openEditProduct = (p: Product) => {
     setProdError('');
-    setImages(p.images || []);
+    setImages((p.images || []).slice(0, 3));
     setVideos(p.videos || []);
     setImageUrlInput('');
     setVideoUrlInput('');
     setEditing(p);
+  };
+
+  const setSlotImage = (slotIdx: number, url: string) => {
+    setImages((prev) => {
+      const slots = [prev[0] || '', prev[1] || '', prev[2] || ''];
+      slots[slotIdx] = url;
+      return slots.filter(Boolean).slice(0, 3);
+    });
+  };
+
+  const handleSlotUpload = async (slotIdx: number, e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || !files.length) return;
+    setUploadingImage(true);
+    setProdError('');
+    try {
+      const uploaded = await uploadMediaFiles(files);
+      if (uploaded[0]?.url) {
+        setImages((prev) => {
+          const slots = [prev[0] || '', prev[1] || '', prev[2] || ''];
+          slots[slotIdx] = uploaded[0].url;
+          return slots.filter(Boolean).slice(0, 3);
+        });
+      }
+    } catch (err: any) {
+      setProdError(err.message || 'Image upload failed');
+    } finally {
+      setUploadingImage(false);
+      e.target.value = '';
+    }
   };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2044,7 +3011,7 @@ function AdminProducts({
     setProdError('');
     try {
       const uploaded = await uploadMediaFiles(files);
-      setImages((prev) => [...prev, ...uploaded.map((f) => f.url)]);
+      setImages((prev) => [...prev, ...uploaded.map((f) => f.url)].filter(Boolean).slice(0, 3));
     } catch (err: any) {
       setProdError(err.message || 'Image upload failed');
     } finally {
@@ -2103,7 +3070,7 @@ function AdminProducts({
       short_description: f.get('short_description'),
       description: f.get('description'),
       specifications: f.get('specifications'),
-      images,
+      images: images.map((u) => u.trim()).filter(Boolean).slice(0, 3),
       videos,
       published: f.get('published') === 'on',
       featured: f.get('featured') === 'on',
@@ -2138,15 +3105,78 @@ function AdminProducts({
     await refresh();
   };
 
+  const applyQuickRestock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!restocking || restockQty < 1) return;
+    setRestockingBusy(true);
+    setProdError('');
+    setRestockMsg('');
+    try {
+      const res = await api('/api/admin/inventory/adjust', {
+        method: 'POST',
+        body: JSON.stringify({
+          product_id: restocking.id,
+          type: 'STOCK_IN',
+          quantity: Number(restockQty),
+          note: restockNote || 'Quick restock from Products'
+        })
+      });
+      setRestockMsg(
+        `Added +${restockQty} units to "${restocking.name}". Updated stock: ${res.stock} units.`
+      );
+      setRestocking(null);
+      setRestockQty(5);
+      setRestockNote('');
+      await refresh();
+    } catch (err: any) {
+      setProdError(err.message || 'Could not update stock');
+    } finally {
+      setRestockingBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    const initOpen: Record<number, boolean> = {};
+    categories.forEach((c) => {
+      if (!c.parent_id && categories.some((s) => s.parent_id === c.id)) initOpen[c.id] = true;
+    });
+    setExpandedCatIds((prev) => ({ ...initOpen, ...prev }));
+  }, [categories]);
+
+  const openCatForm = (cat: Partial<Category>) => {
+    setCatError('');
+    setCatImageUrl(cat.image_url || '');
+    setCatForm(cat);
+  };
+
+  const handleCatImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || !files.length) return;
+    setCatUploadingImg(true);
+    setCatError('');
+    try {
+      const uploaded = await uploadMediaFiles(files);
+      if (uploaded[0]?.url) setCatImageUrl(uploaded[0].url);
+    } catch (err: any) {
+      setCatError(err.message || 'Category image upload failed');
+    } finally {
+      setCatUploadingImg(false);
+      e.target.value = '';
+    }
+  };
+
   const saveCategory = async (e: any) => {
     e.preventDefault();
     setCatSaving(true);
     setCatError('');
     const f = new FormData(e.currentTarget);
+    const parentVal = f.get('parent_id');
     const body = {
       name: String(f.get('name') || '').trim(),
+      parent_id: parentVal ? Number(parentVal) : null,
       description: String(f.get('description') || '').trim(),
       icon: String(f.get('icon') || 'package'),
+      image_url: catImageUrl.trim(),
       sort_order: Number(f.get('sort_order') || 0)
     };
     try {
@@ -2195,10 +3225,13 @@ function AdminProducts({
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              onClick={() => {
-                setCatError('');
-                setCatForm({ icon: 'package', sort_order: categories.length + 1 });
-              }}
+              onClick={() =>
+                openCatForm({
+                  icon: 'package',
+                  parent_id: typeof selectedCat === 'number' ? selectedCat : null,
+                  sort_order: categories.length + 1
+                })
+              }
             >
               <FolderPlus size={15} /> Add
             </button>
@@ -2223,17 +3256,57 @@ function AdminProducts({
                 <input
                   name="name"
                   defaultValue={catForm.name || ''}
-                  placeholder="e.g. Hybrid Inverters"
+                  placeholder="e.g. LED Bulbs, Chargers"
                   required
                 />
+              </label>
+              <label>
+                Parent Category (for dropdown subcategories)
+                <select
+                  name="parent_id"
+                  defaultValue={catForm.parent_id ? String(catForm.parent_id) : ''}
+                >
+                  <option value="">Main Category (Top Level)</option>
+                  {categories
+                    .filter((c) => !c.parent_id && c.id !== catForm.id)
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        Inside: {c.name}
+                      </option>
+                    ))}
+                </select>
               </label>
               <label>
                 Short Subtitle
                 <input
                   name="description"
                   defaultValue={catForm.description || ''}
-                  placeholder="e.g. High-efficiency inverters"
+                  placeholder="e.g. AC/DC solar bulbs & lights"
                 />
+              </label>
+              <label>
+                Category Picture
+                <div className="cat-img-input-row">
+                  <input
+                    type="text"
+                    value={catImageUrl}
+                    onChange={(e) => setCatImageUrl(e.target.value)}
+                    placeholder="Image URL or upload"
+                  />
+                  <label className="btn btn-soft btn-sm upload-trigger">
+                    <Upload size={13} /> {catUploadingImg ? '...' : 'Photo'}
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
+                      hidden
+                      disabled={catUploadingImg}
+                      onChange={handleCatImageUpload}
+                    />
+                  </label>
+                </div>
+                {catImageUrl && (
+                  <img src={catImageUrl} alt="Category preview" className="cat-form-preview" />
+                )}
               </label>
               <div className="cat-form-row">
                 <label>
@@ -2255,7 +3328,11 @@ function AdminProducts({
                 <button type="button" className="btn btn-soft btn-sm" onClick={() => setCatForm(null)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary btn-sm" disabled={catSaving}>
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  disabled={catSaving || catUploadingImg}
+                >
                   {catSaving ? 'Saving...' : 'Save'}
                 </button>
               </div>
@@ -2274,43 +3351,105 @@ function AdminProducts({
               <span className="cat-count">{products.length}</span>
             </div>
 
-            {categories.map((cat) => (
-              <div
-                key={cat.id}
-                className={`admin-cat-item ${selectedCat === cat.id ? 'active' : ''}`}
-              >
-                <button
-                  type="button"
-                  className="admin-cat-select"
-                  onClick={() => setSelectedCat(cat.id)}
-                >
-                  <CategoryIcon name={cat.icon} size={16} />
-                  <span>{cat.name}</span>
-                  <span className="cat-count">{cat.product_count ?? 0}</span>
-                </button>
-                <div className="admin-cat-actions">
-                  <button
-                    type="button"
-                    title="Edit category"
-                    className="icon-mini"
-                    onClick={() => {
-                      setCatError('');
-                      setCatForm(cat);
-                    }}
-                  >
-                    <Pencil size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    title="Delete category"
-                    className="icon-mini danger"
-                    onClick={() => deleteCategory(cat)}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </div>
-              </div>
-            ))}
+            {categories
+              .filter((c) => !c.parent_id)
+              .map((cat) => {
+                const subs = categories.filter((s) => s.parent_id === cat.id);
+                const isExpanded = !!expandedCatIds[cat.id];
+                return (
+                  <div key={cat.id} className="admin-cat-group">
+                    <div className={`admin-cat-item ${selectedCat === cat.id ? 'active' : ''}`}>
+                      {subs.length > 0 && (
+                        <button
+                          type="button"
+                          className={`cat-expand-mini ${isExpanded ? 'open' : ''}`}
+                          onClick={() =>
+                            setExpandedCatIds((prev) => ({ ...prev, [cat.id]: !prev[cat.id] }))
+                          }
+                          title="Show/hide subcategories"
+                        >
+                          <ChevronDown size={13} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="admin-cat-select"
+                        onClick={() => setSelectedCat(cat.id)}
+                      >
+                        {cat.image_url ? (
+                          <img src={cat.image_url} alt={cat.name} className="cat-mini-img" />
+                        ) : (
+                          <CategoryIcon name={cat.icon} size={16} />
+                        )}
+                        <span>{cat.name}</span>
+                        <span className="cat-count">{cat.product_count ?? 0}</span>
+                      </button>
+                      <div className="admin-cat-actions">
+                        <button
+                          type="button"
+                          title="Edit category"
+                          className="icon-mini"
+                          onClick={() => openCatForm(cat)}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          title="Delete category"
+                          className="icon-mini danger"
+                          onClick={() => deleteCategory(cat)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                    {subs.length > 0 && isExpanded && (
+                      <div className="admin-sub-list">
+                        {subs.map((sub) => (
+                          <div
+                            key={sub.id}
+                            className={`admin-cat-item admin-sub-item ${
+                              selectedCat === sub.id ? 'active' : ''
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              className="admin-cat-select"
+                              onClick={() => setSelectedCat(sub.id)}
+                            >
+                              {sub.image_url ? (
+                                <img src={sub.image_url} alt={sub.name} className="cat-mini-img" />
+                              ) : (
+                                <CategoryIcon name={sub.icon} size={14} />
+                              )}
+                              <span>{sub.name}</span>
+                              <span className="cat-count">{sub.product_count ?? 0}</span>
+                            </button>
+                            <div className="admin-cat-actions">
+                              <button
+                                type="button"
+                                title="Edit subcategory"
+                                className="icon-mini"
+                                onClick={() => openCatForm(sub)}
+                              >
+                                <Pencil size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                title="Delete subcategory"
+                                className="icon-mini danger"
+                                onClick={() => deleteCategory(sub)}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
 
             {uncategorizedCount > 0 && (
               <div
@@ -2347,10 +3486,7 @@ function AdminProducts({
                 <button
                   type="button"
                   className="btn btn-soft"
-                  onClick={() => {
-                    setCatError('');
-                    setCatForm(selectedCategoryObj);
-                  }}
+                  onClick={() => openCatForm(selectedCategoryObj)}
                 >
                   <Pencil size={15} /> Edit Category
                 </button>
@@ -2389,11 +3525,21 @@ function AdminProducts({
                     defaultValue={editing.category_id ? String(editing.category_id) : ''}
                   >
                     <option value="">Uncategorized</option>
-                    {categories.map((c) => (
-                      <option value={c.id} key={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
+                    {categories
+                      .filter((c) => !c.parent_id)
+                      .map((parent) => {
+                        const subs = categories.filter((s) => s.parent_id === parent.id);
+                        return (
+                          <optgroup label={parent.name} key={parent.id}>
+                            <option value={parent.id}>{parent.name} (General)</option>
+                            {subs.map((sub) => (
+                              <option value={sub.id} key={sub.id}>
+                                ↳ {sub.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        );
+                      })}
                   </select>
                 </label>
                 <label>
@@ -2469,13 +3615,13 @@ function AdminProducts({
                   <div className="media-box-head">
                     <div>
                       <strong>
-                        <ImagePlus size={16} /> Product Pictures
+                        <ImagePlus size={16} /> Product Pictures (Up to 3 Pictures)
                       </strong>
-                      <small>Upload JPG, PNG, WebP images or paste an image URL</small>
+                      <small>Upload or paste up to 3 pictures for this product (Picture 1 is Main)</small>
                     </div>
                     <label className="btn btn-soft btn-sm upload-trigger">
                       <Upload size={14} />
-                      {uploadingImage ? 'Uploading...' : 'Upload Picture(s)'}
+                      {uploadingImage ? 'Uploading...' : 'Upload All (Max 3)'}
                       <input
                         type="file"
                         accept="image/jpeg,image/png,image/webp,image/gif"
@@ -2486,47 +3632,74 @@ function AdminProducts({
                       />
                     </label>
                   </div>
-                  <div className="media-url-row">
-                    <input
-                      type="url"
-                      value={imageUrlInput}
-                      onChange={(e) => setImageUrlInput(e.target.value)}
-                      placeholder="Or paste image URL (https://...)"
-                    />
-                    <button type="button" className="btn btn-soft btn-sm" onClick={addImageUrl}>
-                      Add URL
-                    </button>
-                  </div>
-                  {images.length > 0 && (
-                    <div className="media-preview-grid">
-                      {images.map((url, idx) => (
-                        <div className="media-preview-item" key={`${url}-${idx}`}>
-                          <img src={url} alt={`Product ${idx + 1}`} />
-                          {idx === 0 && <span className="media-badge">Main</span>}
-                          <div className="media-item-actions">
-                            {idx !== 0 && (
+                  <div className="media-slot-grid">
+                    {[0, 1, 2].map((slotIdx) => {
+                      const slotUrl = images[slotIdx] || '';
+                      return (
+                        <div className="media-slot-card" key={slotIdx}>
+                          <div className="media-slot-top">
+                            <strong>{slotIdx === 0 ? 'Picture 1 (Main)' : `Picture ${slotIdx + 1}`}</strong>
+                            {slotUrl && (
+                              <button
+                                type="button"
+                                className="media-mini-btn danger"
+                                onClick={() => setSlotImage(slotIdx, '')}
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
+                          <div className="media-slot-preview">
+                            {slotUrl ? (
+                              <img src={slotUrl} alt={`Slot ${slotIdx + 1}`} />
+                            ) : (
+                              <span>No picture</span>
+                            )}
+                          </div>
+                          <div className="media-slot-actions">
+                            <label className="btn btn-soft btn-sm upload-trigger full-btn">
+                              <Upload size={13} /> {uploadingImage ? '...' : slotUrl ? 'Change' : 'Upload'}
+                              <input
+                                type="file"
+                                accept="image/jpeg,image/png,image/webp,image/gif"
+                                hidden
+                                disabled={uploadingImage}
+                                onChange={(e) => handleSlotUpload(slotIdx, e)}
+                              />
+                            </label>
+                            {slotIdx !== 0 && slotUrl && (
                               <button
                                 type="button"
                                 className="media-mini-btn"
                                 onClick={() =>
-                                  setImages((prev) => [url, ...prev.filter((_, i) => i !== idx)])
+                                  setImages((prev) => [
+                                    slotUrl,
+                                    ...prev.filter((_, i) => i !== slotIdx)
+                                  ])
                                 }
                               >
                                 Make Main
                               </button>
                             )}
-                            <button
-                              type="button"
-                              className="media-mini-btn danger"
-                              onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
-                            >
-                              Remove
-                            </button>
                           </div>
+                          <input
+                            type="text"
+                            className="media-slot-url"
+                            value={slotUrl}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setImages((prev) => {
+                                const next = [prev[0] || '', prev[1] || '', prev[2] || ''];
+                                next[slotIdx] = val;
+                                return next;
+                              });
+                            }}
+                            placeholder={`Paste Picture ${slotIdx + 1} URL`}
+                          />
                         </div>
-                      ))}
-                    </div>
-                  )}
+                      );
+                    })}
+                  </div>
                 </div>
 
                 <div className="full-field media-box">
@@ -2612,6 +3785,66 @@ function AdminProducts({
             </form>
           )}
 
+          {restockMsg && (
+            <div className="form-success">
+              <CheckCircle2 size={16} /> <span>{restockMsg}</span>
+            </div>
+          )}
+
+          {restocking && (
+            <form className="panel admin-form" onSubmit={applyQuickRestock}>
+              <div className="admin-form-head">
+                <h3>
+                  Increase Stock: {restocking.name} (Current: {restocking.stock})
+                </h3>
+                <button type="button" className="icon-mini" onClick={() => setRestocking(null)}>
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="drive-chips" style={{ marginTop: 0, marginBottom: 12 }}>
+                <span>Quick add:</span>
+                {[1, 5, 10, 20, 50].map((n) => (
+                  <button
+                    type="button"
+                    key={n}
+                    className={`pos-pill ${restockQty === n ? 'active' : ''}`}
+                    onClick={() => setRestockQty(n)}
+                  >
+                    +{n}
+                  </button>
+                ))}
+              </div>
+              <div className="form-grid">
+                <label>
+                  Quantity to Add
+                  <input
+                    type="number"
+                    min="1"
+                    value={restockQty}
+                    onChange={(e) => setRestockQty(Number(e.target.value || 1))}
+                    required
+                  />
+                </label>
+                <label>
+                  Note (optional)
+                  <input
+                    value={restockNote}
+                    onChange={(e) => setRestockNote(e.target.value)}
+                    placeholder="e.g. New battery shipment arrived"
+                  />
+                </label>
+              </div>
+              <div className="form-actions">
+                <button type="button" className="btn btn-soft" onClick={() => setRestocking(null)}>
+                  Cancel
+                </button>
+                <button className="btn btn-primary" disabled={restockingBusy}>
+                  {restockingBusy ? 'Adding...' : `Add +${restockQty} to Stock`}
+                </button>
+              </div>
+            </form>
+          )}
+
           <div className="panel table-wrap">
             <div className="table-toolbar">
               <label className="search-box">
@@ -2653,7 +3886,15 @@ function AdminProducts({
                     </td>
                     <td>{p.category || 'Uncategorized'}</td>
                     <td>{money(p.discount_price || p.selling_price)}</td>
-                    <td>{p.stock}</td>
+                    <td>
+                      <span
+                        className={`stock-pill ${
+                          p.stock <= 0 ? 'out' : p.stock <= p.min_stock ? 'low' : ''
+                        }`}
+                      >
+                        {p.stock}
+                      </span>
+                    </td>
                     <td>
                       <span className="media-pill">
                         {p.images?.length || 0} pic{(p.images?.length || 0) === 1 ? '' : 's'}
@@ -2664,6 +3905,17 @@ function AdminProducts({
                       <span className="status">{p.published ? 'Published' : 'Hidden'}</span>
                     </td>
                     <td className="row-actions">
+                      <button
+                        type="button"
+                        className="btn btn-soft btn-sm"
+                        onClick={() => {
+                          setRestockMsg('');
+                          setRestockQty(5);
+                          setRestocking(p);
+                        }}
+                      >
+                        + Stock
+                      </button>
                       <button type="button" className="text-btn" onClick={() => openEditProduct(p)}>
                         Edit
                       </button>
@@ -3303,59 +4555,46 @@ function AdminProjects() {
             </form>
           )}
 
-          <div className="panel table-wrap">
-            <div className="table-toolbar">
-              <label className="search-box">
-                <Search size={16} />
-                <input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search completed projects..."
-                />
-              </label>
-            </div>
-            <table>
-              <thead>
-                <tr>
-                  <th>Project</th>
-                  <th>Category</th>
-                  <th>Capacity &amp; Location</th>
-                  <th>Media</th>
-                  <th>Status</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((p) => (
-                  <tr key={p.id}>
-                    <td>
-                      <div className="admin-prod-cell">
-                        <img
-                          className="admin-prod-thumb"
-                          src={p.images?.[0] || FALLBACK_IMG}
-                          alt={p.title}
-                        />
-                        <div>
-                          <strong>{p.title}</strong>
-                          <small>{p.completion_date || 'Completed'}</small>
-                        </div>
-                      </div>
-                    </td>
-                    <td>{p.category || 'Uncategorized'}</td>
-                    <td>
-                      {p.capacity || '-'}
-                      {p.location && <small>{p.location}</small>}
-                    </td>
-                    <td>
-                      <span className="media-pill">
-                        {p.images?.length || 0} pic{(p.images?.length || 0) === 1 ? '' : 's'}
-                        {(p.videos?.length || 0) > 0 && ` · ${p.videos.length} video`}
+          <div className="panel" style={{ padding: '12px 14px', marginBottom: 14 }}>
+            <label className="search-box">
+              <Search size={16} />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search completed projects..."
+              />
+            </label>
+          </div>
+
+          <div className="admin-install-grid">
+            {filtered.map((p) => {
+              const hasVideo = (p.videos || []).length > 0;
+              const extraPics = Math.max(0, (p.images || []).length - 1);
+              return (
+                <article className="panel admin-install-card" key={p.id}>
+                  <div className="admin-proj-media">
+                    <img src={p.images?.[0] || FALLBACK_IMG} alt={p.title} />
+                    {hasVideo && (
+                      <span className="video-tag">
+                        <Play size={11} /> Video
                       </span>
-                    </td>
-                    <td>
-                      <span className="status">{p.published ? 'Published' : 'Hidden'}</span>
-                    </td>
-                    <td className="row-actions">
+                    )}
+                    {extraPics > 0 && (
+                      <span className="proj-pic-count">+{extraPics} photos</span>
+                    )}
+                  </div>
+                  <div className="admin-install-body">
+                    <div className="admin-proj-badges">
+                      <span className="status">{p.category || 'Uncategorized'}</span>
+                      {!p.published && <span className="stock-pill out">Hidden</span>}
+                    </div>
+                    <strong>{p.title}</strong>
+                    <small>
+                      {[p.capacity, p.location, p.completion_date].filter(Boolean).join(' · ') ||
+                        'Completed Project'}
+                    </small>
+                    <p>{p.description}</p>
+                    <div className="row-actions">
                       <button type="button" className="text-btn" onClick={() => openEditProject(p)}>
                         Edit
                       </button>
@@ -3366,19 +4605,17 @@ function AdminProjects() {
                       >
                         Delete
                       </button>
-                    </td>
-                  </tr>
-                ))}
-                {filtered.length === 0 && (
-                  <tr>
-                    <td colSpan={6} className="empty-cell">
-                      No completed projects in this category yet. Click{' '}
-                      <strong>Add Completed Project</strong> to add one.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+            {filtered.length === 0 && (
+              <div className="panel empty-cell" style={{ gridColumn: '1 / -1' }}>
+                No completed projects in this category yet. Click{' '}
+                <strong>Add Completed Project</strong> above to upload pictures &amp; details.
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -3387,7 +4624,7 @@ function AdminProjects() {
 }
 
 function AdminInstallations() {
-  const [subTab, setSubTab] = useState<'gallery' | 'requests'>('gallery');
+  const [subTab, setSubTab] = useState<'gallery' | 'requests'>('requests');
   const [gallery, setGallery] = useState<InstallationItem[]>([]);
   const [requests, setRequests] = useState<any[]>([]);
   const [selectedCat, setSelectedCat] = useState('All');
@@ -3872,7 +5109,7 @@ function AdminQR({ settings }: { settings: SiteSettings }) {
           <div className="qr-url-pill">{targetUrl}</div>
 
           <div className="qr-poster-footer">
-            <span>{settings.phone || '+92 300 1234567'}</span>
+            <span>{settings.phone || '03052617230'}</span>
             <span>·</span>
             <span>{settings.address || 'Main Market, Pakistan'}</span>
           </div>
@@ -3883,68 +5120,242 @@ function AdminQR({ settings }: { settings: SiteSettings }) {
 }
 
 function AdminOrders() {
+  const [categoryTab, setCategoryTab] = useState<'website' | 'installations' | 'pos'>('website');
   const [orders, setOrders] = useState<any[]>([]);
-  useEffect(() => {
-    api('/api/admin/orders').then(setOrders);
+  const [installations, setInstallations] = useState<any[]>([]);
+  const [sales, setSales] = useState<any[]>([]);
+
+  const loadAll = useCallback(() => {
+    Promise.all([
+      api('/api/admin/orders'),
+      api('/api/admin/installations'),
+      api('/api/admin/sales')
+    ])
+      .then(([o, i, s]) => {
+        setOrders(o || []);
+        setInstallations(i || []);
+        setSales(s || []);
+      })
+      .catch(() => {});
   }, []);
-  const update = async (id: number, status: string) => {
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  const updateOrderStatus = async (id: number, status: string) => {
     await api(`/api/admin/orders/${id}/status`, { method: 'PUT', body: JSON.stringify({ status }) });
     setOrders((v) => v.map((o) => (o.id === id ? { ...o, status } : o)));
   };
+
+  const updateInstallStatus = async (id: number, status: string) => {
+    const item = installations.find((x) => x.id === id);
+    await api(`/api/admin/installations/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ ...item, status })
+    });
+    setInstallations((v) => v.map((x) => (x.id === id ? { ...x, status } : x)));
+  };
+
+  const deleteInstall = async (id: number) => {
+    if (!confirm('Delete this installation request?')) return;
+    await api(`/api/admin/installations/${id}`, { method: 'DELETE' });
+    setInstallations((v) => v.filter((x) => x.id !== id));
+  };
+
   return (
     <div className="admin-content">
       <div className="admin-heading">
         <div>
-          <h1>Orders</h1>
-          <p>Online and physical sales</p>
+          <h1>Orders &amp; Installation Requests</h1>
+          <p>Separate categories for Website Orders, Installation Orders, and POS Counter Sales</p>
+        </div>
+        <div className="admin-head-actions">
+          <button
+            type="button"
+            className={`btn ${categoryTab === 'website' ? 'btn-primary' : 'btn-soft'}`}
+            onClick={() => setCategoryTab('website')}
+          >
+            Website Orders ({orders.length})
+          </button>
+          <button
+            type="button"
+            className={`btn ${categoryTab === 'installations' ? 'btn-primary' : 'btn-soft'}`}
+            onClick={() => setCategoryTab('installations')}
+          >
+            Installation Requests ({installations.length})
+          </button>
+          <button
+            type="button"
+            className={`btn ${categoryTab === 'pos' ? 'btn-primary' : 'btn-soft'}`}
+            onClick={() => setCategoryTab('pos')}
+          >
+            POS Counter Sales ({sales.length})
+          </button>
         </div>
       </div>
-      <div className="panel table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Order</th>
-              <th>Customer</th>
-              <th>Source</th>
-              <th>Total</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            {orders.map((o) => (
-              <tr key={o.id}>
-                <td>{o.order_number}</td>
-                <td>
-                  {o.customer_name || o.customer_name_db || 'Guest'}
-                  <small>{o.phone}</small>
-                </td>
-                <td>{o.source}</td>
-                <td>{money(o.total)}</td>
-                <td>
-                  <select
-                    className="status-select"
-                    value={o.status}
-                    onChange={(e) => update(o.id, e.target.value)}
-                  >
-                    {[
-                      'Pending',
-                      'Confirmed',
-                      'Processing',
-                      'Shipped',
-                      'Ready for Pickup',
-                      'Completed',
-                      'Cancelled',
-                      'Returned'
-                    ].map((s) => (
-                      <option key={s}>{s}</option>
-                    ))}
-                  </select>
-                </td>
+
+      {categoryTab === 'website' && (
+        <div className="panel table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Order #</th>
+                <th>Customer</th>
+                <th>Source</th>
+                <th>Total</th>
+                <th>Date</th>
+                <th>Status</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {orders.map((o) => (
+                <tr key={o.id}>
+                  <td><strong>{o.order_number}</strong></td>
+                  <td>
+                    {o.customer_name || o.customer_name_db || 'Guest'}
+                    <small>{o.phone}</small>
+                  </td>
+                  <td>{o.source}</td>
+                  <td>{money(o.total)}</td>
+                  <td>{new Date(o.created_at).toLocaleString()}</td>
+                  <td>
+                    <select
+                      className="status-select"
+                      value={o.status}
+                      onChange={(e) => updateOrderStatus(o.id, e.target.value)}
+                    >
+                      {[
+                        'Pending',
+                        'Confirmed',
+                        'Processing',
+                        'Shipped',
+                        'Ready for Pickup',
+                        'Completed',
+                        'Cancelled',
+                        'Returned'
+                      ].map((s) => (
+                        <option key={s}>{s}</option>
+                      ))}
+                    </select>
+                  </td>
+                </tr>
+              ))}
+              {orders.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="empty-cell">No website orders yet.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {categoryTab === 'installations' && (
+        <div className="panel table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Request #</th>
+                <th>Customer</th>
+                <th>Package / Capacity</th>
+                <th>Address &amp; Details</th>
+                <th>Submitted</th>
+                <th>Status</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {installations.map((r) => (
+                <tr key={r.id}>
+                  <td><strong>INST-{r.id}</strong></td>
+                  <td>
+                    <strong>{r.customer_name}</strong>
+                    <small>{r.phone}</small>
+                  </td>
+                  <td><span className="status">{r.capacity || 'Custom'}</span></td>
+                  <td>
+                    {r.address}
+                    {r.details && <small>{r.details}</small>}
+                  </td>
+                  <td>{r.created_at ? new Date(r.created_at).toLocaleString() : '-'}</td>
+                  <td>
+                    <select
+                      className="status-select"
+                      value={r.status || 'New Request'}
+                      onChange={(e) => updateInstallStatus(r.id, e.target.value)}
+                    >
+                      {[
+                        'New Request',
+                        'Site Survey',
+                        'Scheduled',
+                        'In Progress',
+                        'Completed',
+                        'Cancelled'
+                      ].map((s) => (
+                        <option key={s}>{s}</option>
+                      ))}
+                    </select>
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="text-btn danger"
+                      onClick={() => deleteInstall(r.id)}
+                    >
+                      Delete
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {installations.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="empty-cell">
+                    No customer installation requests submitted yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {categoryTab === 'pos' && (
+        <div className="panel table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Bill #</th>
+                <th>Customer</th>
+                <th>Payment</th>
+                <th>Items</th>
+                <th>Total</th>
+                <th>Date</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sales.map((s) => (
+                <tr key={s.id}>
+                  <td><strong>{s.sale_number}</strong></td>
+                  <td>
+                    {s.customer_name || 'Walk-in Customer'}
+                    {s.customer_phone && <small>{s.customer_phone}</small>}
+                  </td>
+                  <td>{s.payment_method}</td>
+                  <td>{s.item_count}</td>
+                  <td><strong>{money(s.total)}</strong></td>
+                  <td>{new Date(s.created_at).toLocaleString()}</td>
+                </tr>
+              ))}
+              {sales.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="empty-cell">No POS counter sales yet.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
@@ -3988,43 +5399,208 @@ function AdminCustomers() {
   );
 }
 
+const EXPENSE_CATEGORIES = [
+  'Shop Rent',
+  'Electricity & Utility Bills',
+  'Staff Salaries',
+  'Transport & Delivery',
+  'Installation Labor & Tools',
+  'Marketing & Ads',
+  'Equipment Maintenance',
+  'Office & Hospitality',
+  'Internet & Phone',
+  'Other Expense'
+];
+
 function AdminExpenses() {
   const [expenses, setExpenses] = useState<any[]>([]);
+  const [selectedCat, setSelectedCat] = useState('Shop Rent');
+  const [customCat, setCustomCat] = useState('');
+  const [dateValue, setDateValue] = useState(() => new Date().toISOString().slice(0, 10));
+  const [filterCat, setFilterCat] = useState('All');
+  const [filterPeriod, setFilterPeriod] = useState<'all' | 'today' | '7d' | 'month' | 'year'>('all');
+  const [search, setSearch] = useState('');
+  const [msg, setMsg] = useState('');
+
   const load = () => api('/api/admin/expenses').then(setExpenses);
   useEffect(() => {
     load();
   }, []);
-  const add = async (e: any) => {
+
+  const add = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const f = new FormData(e.currentTarget);
+    const formEl = e.currentTarget;
+    const f = new FormData(formEl);
+    const category = selectedCat === 'Other Expense' && customCat.trim() ? customCat.trim() : selectedCat;
     await api('/api/admin/expenses', {
       method: 'POST',
       body: JSON.stringify({
         title: f.get('title'),
-        category: f.get('category'),
+        category,
         amount: f.get('amount'),
-        date: f.get('date')
+        date: dateValue,
+        notes: f.get('notes') || ''
       })
     });
-    e.currentTarget.reset();
+    formEl.reset();
+    setCustomCat('');
+    setMsg(`Expense recorded under "${category}" for ${dateValue}.`);
     load();
   };
+
+  const removeExpense = async (id: number) => {
+    if (!confirm('Delete this expense record?')) return;
+    await api(`/api/admin/expenses/${id}`, { method: 'DELETE' });
+    load();
+  };
+
+  const filtered = useMemo(() => {
+    const now = new Date();
+    const todayStr = now.toISOString().slice(0, 10);
+    const monthStr = todayStr.slice(0, 7);
+    const yearStr = todayStr.slice(0, 4);
+    const sevenDaysAgo = new Date(now.getTime() - 7 * 86400000).toISOString().slice(0, 10);
+
+    return expenses.filter((x) => {
+      const catOk = filterCat === 'All' || x.category === filterCat;
+      const d = String(x.date || '');
+      const periodOk =
+        filterPeriod === 'all'
+          ? true
+          : filterPeriod === 'today'
+          ? d === todayStr
+          : filterPeriod === '7d'
+          ? d >= sevenDaysAgo
+          : filterPeriod === 'month'
+          ? d.startsWith(monthStr)
+          : d.startsWith(yearStr);
+      const q = search.trim().toLowerCase();
+      const searchOk = !q || `${x.title} ${x.category} ${x.notes || ''}`.toLowerCase().includes(q);
+      return catOk && periodOk && searchOk;
+    });
+  }, [expenses, filterCat, filterPeriod, search]);
+
+  const filteredTotal = filtered.reduce((s, x) => s + Number(x.amount || 0), 0);
+
+  const exportExpensesCsv = () => {
+    const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = [
+      ['Title', 'Category', 'Amount (Rs)', 'Date', 'Notes'].map(esc).join(','),
+      ...filtered.map((x) => [x.title, x.category, x.amount, x.date, x.notes || ''].map(esc).join(','))
+    ];
+    const blob = new Blob(['\uFEFF' + rows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `salman-expenses-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
   return (
     <div className="admin-content">
       <div className="admin-heading">
         <div>
           <h1>Expenses</h1>
-          <p>Record operating costs</p>
+          <p>Select expense category from dropdown and filter records easily by date</p>
+        </div>
+        <div className="admin-head-actions">
+          <button type="button" className="btn btn-soft" onClick={exportExpensesCsv}>
+            <FileSpreadsheet size={15} /> Export Excel (.csv)
+          </button>
         </div>
       </div>
-      <form className="panel expense-form" onSubmit={add}>
-        <input name="title" placeholder="Expense title" required />
-        <input name="category" placeholder="Category" />
-        <input name="amount" type="number" placeholder="Amount" required />
-        <input name="date" type="date" />
-        <button className="btn btn-primary">Add Expense</button>
+
+      {msg && (
+        <div className="form-success">
+          <CheckCircle2 size={16} /> <span>{msg}</span>
+        </div>
+      )}
+
+      <form className="panel admin-form" onSubmit={add}>
+        <h3>Add New Expense</h3>
+        <div className="form-grid">
+          <label>
+            Expense Title
+            <input name="title" placeholder="e.g. Monthly shop electricity bill" required />
+          </label>
+          <label>
+            Expense Category
+            <select value={selectedCat} onChange={(e) => setSelectedCat(e.target.value)}>
+              {EXPENSE_CATEGORIES.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </label>
+          {selectedCat === 'Other Expense' && (
+            <label>
+              Custom Category Name
+              <input
+                value={customCat}
+                onChange={(e) => setCustomCat(e.target.value)}
+                placeholder="Type custom expense category"
+                required
+              />
+            </label>
+          )}
+          <label>
+            Amount (Rs)
+            <input name="amount" type="number" min="1" step="any" placeholder="0" required />
+          </label>
+          <label>
+            Date
+            <input
+              type="date"
+              value={dateValue}
+              onChange={(e) => setDateValue(e.target.value)}
+              required
+            />
+          </label>
+          <label>
+            Notes (optional)
+            <input name="notes" placeholder="Bill # or extra details" />
+          </label>
+        </div>
+        <button className="btn btn-primary" style={{ marginTop: 14 }}>
+          <Plus size={15} /> Add Expense
+        </button>
       </form>
+
       <div className="panel table-wrap">
+        <div className="expense-filter-bar">
+          <label className="search-box">
+            <Search size={16} />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search expenses..."
+            />
+          </label>
+          <select value={filterCat} onChange={(e) => setFilterCat(e.target.value)}>
+            <option value="All">All Categories</option>
+            {Array.from(new Set([...EXPENSE_CATEGORIES, ...expenses.map((e) => e.category).filter(Boolean)])).map(
+              (c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              )
+            )}
+          </select>
+          <select value={filterPeriod} onChange={(e) => setFilterPeriod(e.target.value as any)}>
+            <option value="all">All Dates</option>
+            <option value="today">Today</option>
+            <option value="7d">Last 7 Days</option>
+            <option value="month">This Month</option>
+            <option value="year">This Year</option>
+          </select>
+          <div className="expense-total-pill">
+            Total ({filtered.length}): <strong>{money(filteredTotal)}</strong>
+          </div>
+        </div>
         <table>
           <thead>
             <tr>
@@ -4032,17 +5608,36 @@ function AdminExpenses() {
               <th>Category</th>
               <th>Amount</th>
               <th>Date</th>
+              <th>Notes</th>
+              <th></th>
             </tr>
           </thead>
           <tbody>
-            {expenses.map((x) => (
+            {filtered.map((x) => (
               <tr key={x.id}>
-                <td>{x.title}</td>
-                <td>{x.category}</td>
-                <td>{money(x.amount)}</td>
+                <td><strong>{x.title}</strong></td>
+                <td><span className="status">{x.category || 'General'}</span></td>
+                <td><strong>{money(x.amount)}</strong></td>
                 <td>{x.date}</td>
+                <td>{x.notes || '-'}</td>
+                <td>
+                  <button
+                    type="button"
+                    className="text-btn danger"
+                    onClick={() => removeExpense(x.id)}
+                  >
+                    Delete
+                  </button>
+                </td>
               </tr>
             ))}
+            {filtered.length === 0 && (
+              <tr>
+                <td colSpan={6} className="empty-cell">
+                  No expenses match the selected category or date filter.
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
@@ -4317,7 +5912,7 @@ function AdminPOS({
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('Cash');
-  const [discount, setDiscount] = useState(0);
+  const [discount, setDiscount] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [saleMessage, setSaleMessage] = useState('');
@@ -4372,10 +5967,18 @@ function AdminPOS({
   };
 
   const subtotal = bill.reduce((s, i) => s + i.price * i.quantity, 0);
-  const total = Math.max(0, subtotal - Number(discount || 0));
+  const discountAmount = Math.max(0, Number(discount || 0));
+  const total = Math.max(0, subtotal - discountAmount);
 
   const completeSale = async () => {
     if (!bill.length) return;
+    if (customerPhone.trim()) {
+      const phoneErr = validatePakPhone(customerPhone, false);
+      if (phoneErr) {
+        setError(phoneErr);
+        return;
+      }
+    }
     setSubmitting(true);
     setError('');
     try {
@@ -4385,7 +5988,7 @@ function AdminPOS({
           customer_name: customerName,
           phone: customerPhone,
           payment_method: paymentMethod,
-          discount: Number(discount || 0),
+          discount: discountAmount,
           items: bill.map((i) => ({
             product_id: i.product.id,
             quantity: i.quantity,
@@ -4400,7 +6003,7 @@ function AdminPOS({
       setBill([]);
       setCustomerName('');
       setCustomerPhone('');
-      setDiscount(0);
+      setDiscount('');
       await refresh();
       loadSales();
     } catch (err: any) {
@@ -4476,7 +6079,7 @@ function AdminPOS({
               <strong>{settings.company_name || 'Salman Solar & Electronics'}</strong>
               {settings.tagline && <small>{settings.tagline}</small>}
               <small>
-                Shop Phone: {settings.phone || '+92 300 1234567'} · Email:{' '}
+                Shop Phone: {settings.phone || '03052617230'} · Email:{' '}
                 {settings.email || 'sales@salmanelectronics.pk'}
               </small>
               {settings.address && <small>{settings.address}</small>}
@@ -4539,7 +6142,7 @@ function AdminPOS({
               <div className="grand"><span>Total Bill Paid</span><strong>{money(receipt.total)}</strong></div>
             </div>
             <div className="pos-receipt-footer">
-              Thank you for your business! For support call {settings.phone || '+92 300 1234567'} or
+              Thank you for your business! For support call {settings.phone || '03052617230'} or
               email {settings.email || 'sales@salmanelectronics.pk'}.
             </div>
           </div>
@@ -4617,9 +6220,10 @@ function AdminPOS({
                 placeholder="Walk-in Customer Name (optional)"
               />
               <input
+                type="tel"
                 value={customerPhone}
-                onChange={(e) => setCustomerPhone(e.target.value)}
-                placeholder="Phone (optional)"
+                onChange={(e) => setCustomerPhone(formatPakPhone(e.target.value))}
+                placeholder="03XXXXXXXXX or +923..."
               />
             </div>
 
@@ -4661,10 +6265,16 @@ function AdminPOS({
                 <label>
                   Discount (Rs)
                   <input
-                    type="number"
-                    min="0"
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="0"
                     value={discount}
-                    onChange={(e) => setDiscount(Number(e.target.value || 0))}
+                    onChange={(e) => {
+                      const cleaned = e.target.value
+                        .replace(/[^0-9.]/g, '')
+                        .replace(/^0+(?=\d)/, '');
+                      setDiscount(cleaned);
+                    }}
                   />
                 </label>
                 <label>
@@ -5096,37 +6706,90 @@ function AdminInventory({
 }
 
 function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
-  const [snapshots, setSnapshots] = useState<Array<{ name: string; size: number; created_at: string }>>([]);
+  const [snapshots, setSnapshots] = useState<
+    Array<{ name: string; fullPath?: string; size: number; created_at: string }>
+  >([]);
+  const [backupDir, setBackupDir] = useState('');
+  const [defaultDir, setDefaultDir] = useState('');
+  const [drives, setDrives] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
 
-  const loadSnapshots = useCallback(() => {
-    api('/api/admin/backup/list').then(setSnapshots).catch(() => {});
+  const loadBackupState = useCallback(async () => {
+    try {
+      const [cfg, listData] = await Promise.all([
+        api('/api/admin/backup/config'),
+        api('/api/admin/backup/list')
+      ]);
+      setBackupDir(cfg.backup_dir || '');
+      setDefaultDir(cfg.default_dir || '');
+      setDrives(cfg.drives || []);
+      setSnapshots(Array.isArray(listData) ? listData : listData.files || []);
+    } catch (e: any) {
+      setErr(
+        e.message ||
+          'Could not connect to the Backup API. Make sure the backend server is running and you are signed in.'
+      );
+    }
   }, []);
 
   useEffect(() => {
-    loadSnapshots();
-  }, [loadSnapshots]);
+    loadBackupState();
+  }, [loadBackupState]);
 
-  const downloadAuthenticated = async (endpoint: string, filename: string) => {
+  const saveSsdFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setMsg('');
     setErr('');
-    const token = localStorage.getItem('admin_token');
-    const res = await fetch(endpoint, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {}
-    });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({ message: 'Download failed' }));
-      setErr(body.message);
-      return;
+    try {
+      const res = await api('/api/admin/backup/config', {
+        method: 'PUT',
+        body: JSON.stringify({ backup_dir: backupDir.trim() })
+      });
+      setBackupDir(res.backup_dir || '');
+      setMsg(res.message || `SSD backup folder saved: ${res.backup_dir}`);
+      await loadBackupState();
+    } catch (error: any) {
+      setErr(error.message || 'Could not set SSD backup folder');
+    } finally {
+      setBusy(false);
     }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
+  };
+
+  const downloadAuthenticated = async (endpoint: string, filename: string, label: string) => {
+    setBusy(true);
+    setMsg('');
+    setErr('');
+    try {
+      const token = localStorage.getItem('admin_token');
+      const res = await fetch(endpoint, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({ message: `Download failed (${res.status})` }));
+        throw new Error(body.message || 'Download failed');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      setMsg(
+        `${label} downloaded successfully (${filename}, ${(blob.size / 1024).toFixed(
+          1
+        )} KB). Keep this file safe to restore your database anytime!`
+      );
+    } catch (error: any) {
+      setErr(error.message || 'Backup download failed. Please check the server and try again.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const saveServerSnapshot = async () => {
@@ -5135,10 +6798,16 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
     setErr('');
     try {
       const r = await api('/api/admin/backup/save-local', { method: 'POST' });
-      setMsg(`Server backup snapshot saved: ${r.filename}`);
-      loadSnapshots();
+      const kb = r.sizeBytes ? ` (${(r.sizeBytes / 1024).toFixed(1)} KB)` : '';
+      const summary = r.counts
+        ? ` — ${r.counts.products ?? 0} products, ${r.counts.categories ?? 0} categories, ${
+            r.counts.completed_projects ?? 0
+          } projects, ${r.counts.orders ?? 0} orders, ${r.counts.sales ?? 0} POS sales backed up.`
+        : '';
+      setMsg(`Backup saved to SSD successfully! Location: ${r.fullPath || r.filename}${kb}${summary}`);
+      await loadBackupState();
     } catch (e: any) {
-      setErr(e.message || 'Could not save snapshot');
+      setErr(e.message || 'Could not save backup to SSD');
     } finally {
       setBusy(false);
     }
@@ -5166,6 +6835,7 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
         body: JSON.stringify({ backup: parsed })
       });
       await onRestored();
+      await loadBackupState();
       setMsg(
         `${r.message} Products restored: ${r.restoredCounts?.products ?? 0}, Categories: ${
           r.restoredCounts?.categories ?? 0
@@ -5182,7 +6852,7 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
   const restoreServerSnapshot = async (filename: string) => {
     if (
       !confirm(
-        `Restore entire database from server snapshot "${filename}"? Current records will be replaced.`
+        `Restore entire database from "${filename}"? Current records will be replaced.`
       )
     ) {
       return;
@@ -5196,10 +6866,11 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
         body: JSON.stringify({ filename })
       });
       await onRestored();
+      await loadBackupState();
       setMsg(
         `${r.message} Products restored: ${r.restoredCounts?.products ?? 0}, Categories: ${
           r.restoredCounts?.categories ?? 0
-        }.`
+        }, Projects: ${r.restoredCounts?.completed_projects ?? 0}.`
       );
     } catch (error: any) {
       setErr(error.message || 'Restore failed');
@@ -5209,9 +6880,18 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
   };
 
   const deleteSnapshot = async (filename: string) => {
-    if (!confirm(`Delete backup snapshot "${filename}"?`)) return;
-    await api(`/api/admin/backup/local/${encodeURIComponent(filename)}`, { method: 'DELETE' });
-    loadSnapshots();
+    if (!confirm(`Delete backup "${filename}" from SSD?`)) return;
+    setMsg('');
+    setErr('');
+    try {
+      const res = await api(`/api/admin/backup/local/${encodeURIComponent(filename)}`, {
+        method: 'DELETE'
+      });
+      setMsg(res.message || `Deleted ${filename}`);
+      await loadBackupState();
+    } catch (error: any) {
+      setErr(error.message || 'Could not delete snapshot');
+    }
   };
 
   const stamp = new Date().toISOString().slice(0, 10);
@@ -5220,10 +6900,10 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
     <div className="admin-content">
       <div className="admin-heading">
         <div>
-          <h1>Database Backup &amp; Disaster Recovery</h1>
+          <h1>Database Backup &amp; SSD Storage</h1>
           <p>
-            Back up your entire MySQL database and restore it anytime — even if the database was
-            completely wiped or destroyed.
+            Choose your SSD folder path to store backups locally, download JSON/SQL copies, or
+            restore your database anytime — even if the database was completely destroyed.
           </p>
         </div>
       </div>
@@ -5235,41 +6915,98 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
       )}
       {err && <div className="form-error">{err}</div>}
 
+      {/* SSD Folder Address Configuration */}
+      <form className="panel admin-form" onSubmit={saveSsdFolder} style={{ marginBottom: 18 }}>
+        <h3>SSD / Local Drive Backup Address</h3>
+        <p className="qr-hint" style={{ marginTop: 0, marginBottom: 10 }}>
+          Set the folder address on your SSD where database backups (<code>.json</code> and{' '}
+          <code>.sql</code>) will be saved automatically when you click <strong>Save Backup to SSD</strong>.
+        </p>
+        <div className="ssd-path-row">
+          <input
+            type="text"
+            value={backupDir}
+            onChange={(e) => setBackupDir(e.target.value)}
+            placeholder="e.g. D:\SalmanBackups or C:\SalmanBackups"
+            required
+          />
+          <button type="submit" className="btn btn-primary" disabled={busy}>
+            Save SSD Address
+          </button>
+          {defaultDir && backupDir !== defaultDir && (
+            <button
+              type="button"
+              className="btn btn-soft"
+              disabled={busy}
+              onClick={() => setBackupDir(defaultDir)}
+            >
+              Use Default Folder
+            </button>
+          )}
+        </div>
+        {drives.length > 0 && (
+          <div className="drive-chips">
+            <span>Quick SSD / Drive folders:</span>
+            {drives.map((d) => {
+              const preset = `${d}SalmanBackups`;
+              return (
+                <button
+                  type="button"
+                  key={d}
+                  className="pos-pill"
+                  onClick={() => setBackupDir(preset)}
+                >
+                  {preset}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </form>
+
       <div className="backup-grid">
         <section className="panel backup-card">
-          <h3>1. Create &amp; Download Backup</h3>
+          <h3>1. Create &amp; Save Backup</h3>
           <p>
-            Save a full copy of all products, categories, projects, installations, orders, POS sales,
-            customers, and settings.
+            Saves all 22 tables (products, categories, projects, installations, orders, POS sales,
+            customers, inventory, settings) to your SSD folder or downloads them to your browser.
           </p>
           <div className="backup-actions">
             <button
               type="button"
               className="btn btn-primary"
               disabled={busy}
-              onClick={() =>
-                downloadAuthenticated('/api/admin/backup/download', `salman-backup-${stamp}.json`)
-              }
-            >
-              <Download size={16} /> Download Full Backup (.json)
-            </button>
-            <button
-              type="button"
-              className="btn btn-soft"
-              disabled={busy}
-              onClick={() =>
-                downloadAuthenticated('/api/admin/backup/sql', `salman-backup-${stamp}.sql`)
-              }
-            >
-              <Download size={16} /> Download MySQL Dump (.sql)
-            </button>
-            <button
-              type="button"
-              className="btn btn-soft"
-              disabled={busy}
               onClick={saveServerSnapshot}
             >
-              <Database size={16} /> Save Snapshot on Server
+              <Database size={16} /> {busy ? 'Saving...' : 'Save Backup to SSD'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-soft"
+              disabled={busy}
+              onClick={() =>
+                downloadAuthenticated(
+                  '/api/admin/backup/download',
+                  `salman-backup-${stamp}.json`,
+                  'Full JSON backup'
+                )
+              }
+            >
+              <Download size={16} /> Download Backup (.json)
+            </button>
+            <button
+              type="button"
+              className="btn btn-soft"
+              disabled={busy}
+              onClick={() =>
+                downloadAuthenticated(
+                  '/api/admin/backup/sql',
+                  `salman-backup-${stamp}.sql`,
+                  'MySQL dump (.sql)'
+                )
+              }
+            >
+              <Download size={16} /> Download MySQL (.sql)
             </button>
           </div>
         </section>
@@ -5277,9 +7014,9 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
         <section className="panel backup-card">
           <h3>2. Restore Destroyed / Lost Database</h3>
           <p>
-            If your MySQL database is ever dropped or corrupted, the system automatically recreates
-            the empty schema on login, and you can upload your <code>.json</code> backup file here
-            to restore 100% of your data immediately.
+            If your MySQL database is ever dropped or destroyed, logging in automatically rebuilds
+            the empty schema, and uploading your <code>.json</code> backup file restores 100% of
+            your data immediately.
           </p>
           <label className="btn btn-primary upload-trigger" style={{ alignSelf: 'flex-start' }}>
             <Upload size={16} /> {busy ? 'Restoring...' : 'Upload & Restore Backup (.json)'}
@@ -5295,11 +7032,13 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
       </div>
 
       <div className="panel table-wrap" style={{ marginTop: 18 }}>
-        <h3>Saved Server Snapshots ({snapshots.length})</h3>
+        <h3>
+          Saved Backups in SSD Folder ({snapshots.length}){backupDir ? ` · ${backupDir}` : ''}
+        </h3>
         <table>
           <thead>
             <tr>
-              <th>Snapshot File</th>
+              <th>Backup File</th>
               <th>Created</th>
               <th>Size</th>
               <th></th>
@@ -5308,7 +7047,10 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
           <tbody>
             {snapshots.map((s) => (
               <tr key={s.name}>
-                <td><strong>{s.name}</strong></td>
+                <td>
+                  <strong>{s.name}</strong>
+                  {s.fullPath && <small>{s.fullPath}</small>}
+                </td>
                 <td>{new Date(s.created_at).toLocaleString()}</td>
                 <td>{(s.size / 1024).toFixed(1)} KB</td>
                 <td className="row-actions">
@@ -5326,7 +7068,8 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
                     onClick={() =>
                       downloadAuthenticated(
                         `/api/admin/backup/local/${encodeURIComponent(s.name)}`,
-                        s.name
+                        s.name,
+                        'Backup snapshot'
                       )
                     }
                   >
@@ -5345,13 +7088,820 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
             {snapshots.length === 0 && (
               <tr>
                 <td colSpan={4} className="empty-cell">
-                  No server snapshots saved yet. Click <strong>Save Snapshot on Server</strong> above.
+                  No backups in this SSD folder yet. Click <strong>Save Backup to SSD</strong> above.
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
+    </div>
+  );
+}
+
+function AdminSuppliers({
+  products,
+  refreshCatalog
+}: {
+  products: Product[];
+  refreshCatalog: () => Promise<void>;
+}) {
+  const [subTab, setSubTab] = useState<'suppliers' | 'purchases'>('suppliers');
+  const [suppliers, setSuppliers] = useState<any[]>([]);
+  const [purchases, setPurchases] = useState<any[]>([]);
+  const [editing, setEditing] = useState<any>(null);
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+
+  // Purchase stock-in form
+  const [poSupplierId, setPoSupplierId] = useState('');
+  const [poInvoice, setPoInvoice] = useState('');
+  const [poProductId, setPoProductId] = useState('');
+  const [poQty, setPoQty] = useState(5);
+  const [poCost, setPoCost] = useState(0);
+  const [poPaid, setPoPaid] = useState(0);
+  const [poSaving, setPoSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    const [s, p] = await Promise.all([api('/api/admin/suppliers'), api('/api/admin/purchases')]);
+    setSuppliers(s || []);
+    setPurchases(p || []);
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const saveSupplier = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setErr('');
+    setMsg('');
+    const f = new FormData(e.currentTarget);
+    const body = {
+      name: String(f.get('name') || '').trim(),
+      phone: String(f.get('phone') || '').trim(),
+      email: String(f.get('email') || '').trim(),
+      address: String(f.get('address') || '').trim(),
+      balance: Number(f.get('balance') || 0)
+    };
+    try {
+      if (editing?.id) {
+        await api(`/api/admin/suppliers/${editing.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(body)
+        });
+        setMsg(`Supplier "${body.name}" updated.`);
+      } else {
+        await api('/api/admin/suppliers', {
+          method: 'POST',
+          body: JSON.stringify(body)
+        });
+        setMsg(`Supplier "${body.name}" added.`);
+      }
+      setEditing(null);
+      await load();
+    } catch (error: any) {
+      setErr(error.message || 'Could not save supplier');
+    }
+  };
+
+  const deleteSupplier = async (s: any) => {
+    if (!confirm(`Delete supplier "${s.name}"?`)) return;
+    await api(`/api/admin/suppliers/${s.id}`, { method: 'DELETE' });
+    await load();
+  };
+
+  const handleSelectPurchaseProduct = (idStr: string) => {
+    setPoProductId(idStr);
+    const prod = products.find((p) => String(p.id) === idStr);
+    if (prod) {
+      setPoCost(prod.purchase_price || 0);
+      setPoPaid((prod.purchase_price || 0) * poQty);
+    }
+  };
+
+  const recordPurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!poProductId || poQty < 1) return;
+    setPoSaving(true);
+    setErr('');
+    setMsg('');
+    const total = Number(poQty) * Number(poCost);
+    try {
+      const res = await api('/api/admin/purchases', {
+        method: 'POST',
+        body: JSON.stringify({
+          supplier_id: poSupplierId ? Number(poSupplierId) : null,
+          invoice_number: poInvoice.trim(),
+          status: 'Received',
+          subtotal: total,
+          total,
+          paid: Number(poPaid),
+          items: [{ product_id: Number(poProductId), quantity: Number(poQty), cost: Number(poCost) }]
+        })
+      });
+      setMsg(res.message || 'Supplier purchase saved and product stock increased!');
+      setPoInvoice('');
+      setPoQty(5);
+      await load();
+      await refreshCatalog();
+    } catch (error: any) {
+      setErr(error.message || 'Purchase failed');
+    } finally {
+      setPoSaving(false);
+    }
+  };
+
+  return (
+    <div className="admin-content">
+      <div className="admin-heading">
+        <div>
+          <h1>Suppliers &amp; Stock Purchases</h1>
+          <p>Manage suppliers and record restock purchases (automatically increases product stock)</p>
+        </div>
+        <div className="admin-head-actions">
+          <button
+            type="button"
+            className={`btn ${subTab === 'suppliers' ? 'btn-primary' : 'btn-soft'}`}
+            onClick={() => setSubTab('suppliers')}
+          >
+            <Truck size={15} /> Suppliers ({suppliers.length})
+          </button>
+          <button
+            type="button"
+            className={`btn ${subTab === 'purchases' ? 'btn-primary' : 'btn-soft'}`}
+            onClick={() => setSubTab('purchases')}
+          >
+            <Package size={15} /> Restock Purchases ({purchases.length})
+          </button>
+          {subTab === 'suppliers' && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                setErr('');
+                setEditing({});
+              }}
+            >
+              <Plus size={15} /> Add Supplier
+            </button>
+          )}
+        </div>
+      </div>
+
+      {msg && (
+        <div className="form-success">
+          <CheckCircle2 size={16} /> <span>{msg}</span>
+        </div>
+      )}
+      {err && <div className="form-error">{err}</div>}
+
+      {subTab === 'suppliers' ? (
+        <>
+          {editing && (
+            <form className="panel admin-form" onSubmit={saveSupplier}>
+              <div className="admin-form-head">
+                <h3>{editing.id ? `Edit Supplier: ${editing.name}` : 'Add New Supplier'}</h3>
+                <button type="button" className="icon-mini" onClick={() => setEditing(null)}>
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="form-grid">
+                <label>
+                  Supplier / Company Name
+                  <input name="name" defaultValue={editing.name || ''} required />
+                </label>
+                <label>
+                  Phone Number
+                  <input name="phone" defaultValue={editing.phone || ''} />
+                </label>
+                <label>
+                  Email
+                  <input name="email" type="email" defaultValue={editing.email || ''} />
+                </label>
+                <label>
+                  Payable Balance (Rs)
+                  <input name="balance" type="number" step="any" defaultValue={editing.balance ?? 0} />
+                </label>
+                <label className="full-field">
+                  Address
+                  <input name="address" defaultValue={editing.address || ''} />
+                </label>
+              </div>
+              <div className="form-actions">
+                <button type="button" className="btn btn-soft" onClick={() => setEditing(null)}>
+                  Cancel
+                </button>
+                <button className="btn btn-primary">Save Supplier</button>
+              </div>
+            </form>
+          )}
+
+          <div className="panel table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Supplier</th>
+                  <th>Phone</th>
+                  <th>Email</th>
+                  <th>Address</th>
+                  <th>Balance Due</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {suppliers.map((s) => (
+                  <tr key={s.id}>
+                    <td><strong>{s.name}</strong></td>
+                    <td>{s.phone || '-'}</td>
+                    <td>{s.email || '-'}</td>
+                    <td>{s.address || '-'}</td>
+                    <td><strong>{money(s.balance)}</strong></td>
+                    <td className="row-actions">
+                      <button type="button" className="text-btn" onClick={() => setEditing(s)}>
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        className="text-btn danger"
+                        onClick={() => deleteSupplier(s)}
+                      >
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {suppliers.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="empty-cell">
+                      No suppliers added yet. Click <strong>Add Supplier</strong> above.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : (
+        <>
+          <form className="panel admin-form" onSubmit={recordPurchase}>
+            <h3>Receive Stock from Supplier</h3>
+            <div className="form-grid">
+              <label>
+                Supplier
+                <select value={poSupplierId} onChange={(e) => setPoSupplierId(e.target.value)}>
+                  <option value="">General / Direct Supplier</option>
+                  {suppliers.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Invoice / Bill #
+                <input
+                  value={poInvoice}
+                  onChange={(e) => setPoInvoice(e.target.value)}
+                  placeholder="e.g. INV-2026-01"
+                />
+              </label>
+              <label>
+                Product to Restock
+                <select
+                  value={poProductId}
+                  onChange={(e) => handleSelectPurchaseProduct(e.target.value)}
+                  required
+                >
+                  <option value="">Select Product...</option>
+                  {products.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} (Stock: {p.stock})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Quantity Received
+                <input
+                  type="number"
+                  min="1"
+                  value={poQty}
+                  onChange={(e) => {
+                    const q = Number(e.target.value || 1);
+                    setPoQty(q);
+                    setPoPaid(q * poCost);
+                  }}
+                  required
+                />
+              </label>
+              <label>
+                Unit Purchase Cost (Rs)
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={poCost}
+                  onChange={(e) => {
+                    const c = Number(e.target.value || 0);
+                    setPoCost(c);
+                    setPoPaid(poQty * c);
+                  }}
+                  required
+                />
+              </label>
+              <label>
+                Amount Paid (Rs)
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={poPaid}
+                  onChange={(e) => setPoPaid(Number(e.target.value || 0))}
+                />
+              </label>
+            </div>
+            <button className="btn btn-primary" style={{ marginTop: 14 }} disabled={poSaving}>
+              {poSaving ? 'Saving...' : `Record Purchase (+${poQty} Stock · Total ${money(poQty * poCost)})`}
+            </button>
+          </form>
+
+          <div className="panel table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Invoice #</th>
+                  <th>Supplier</th>
+                  <th>Items</th>
+                  <th>Total</th>
+                  <th>Paid</th>
+                  <th>Status</th>
+                  <th>Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                {purchases.map((p) => (
+                  <tr key={p.id}>
+                    <td><strong>{p.invoice_number || `PO-${p.id}`}</strong></td>
+                    <td>{p.supplier_name || 'Direct Supplier'}</td>
+                    <td>{p.item_count}</td>
+                    <td><strong>{money(p.total)}</strong></td>
+                    <td>{money(p.paid)}</td>
+                    <td><span className="status">{p.status}</span></td>
+                    <td>{new Date(p.created_at).toLocaleDateString()}</td>
+                  </tr>
+                ))}
+                {purchases.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="empty-cell">
+                      No supplier purchases recorded yet.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function AdminAccount({
+  currentUser,
+  onUserUpdated
+}: {
+  currentUser: AuthUser;
+  onUserUpdated: (user: AuthUser) => void;
+}) {
+  const isAdmin = currentUser.role === 'Super Admin';
+  const [name, setName] = useState(currentUser.name || '');
+  const [email, setEmail] = useState(currentUser.email || '');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileMsg, setProfileMsg] = useState('');
+  const [profileError, setProfileError] = useState('');
+
+  const [users, setUsers] = useState<AuthUser[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [editingUser, setEditingUser] = useState<AuthUser | null>(null);
+  const [uName, setUName] = useState('');
+  const [uEmail, setUEmail] = useState('');
+  const [uPassword, setUPassword] = useState('');
+  const [uRoleId, setURoleId] = useState(7);
+  const [uActive, setUActive] = useState(1);
+  const [userMsg, setUserMsg] = useState('');
+  const [userError, setUserError] = useState('');
+  const [savingUser, setSavingUser] = useState(false);
+
+  useEffect(() => {
+    setName(currentUser.name || '');
+    setEmail(currentUser.email || '');
+  }, [currentUser]);
+
+  const loadUsers = useCallback(async () => {
+    if (!isAdmin) return;
+    setLoadingUsers(true);
+    try {
+      const list = await api('/api/admin/users');
+      setUsers(list);
+    } catch {
+      // ignore if unauthorized
+    } finally {
+      setLoadingUsers(false);
+    }
+  }, [isAdmin]);
+
+  useEffect(() => {
+    loadUsers();
+  }, [loadUsers]);
+
+  const saveMyProfile = async (e: any) => {
+    e.preventDefault();
+    setProfileMsg('');
+    setProfileError('');
+
+    if (newPassword || confirmPassword || currentPassword) {
+      if (!currentPassword) {
+        setProfileError('Please enter your current password to set a new password.');
+        return;
+      }
+      if (newPassword.length < 6) {
+        setProfileError('New password must be at least 6 characters.');
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        setProfileError('New password and confirmation do not match.');
+        return;
+      }
+    }
+
+    setSavingProfile(true);
+    try {
+      const res = await api('/api/auth/profile', {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: name.trim(),
+          email: email.trim(),
+          current_password: currentPassword,
+          new_password: newPassword
+        })
+      });
+      if (res.token) localStorage.setItem('admin_token', res.token);
+      if (res.user) {
+        localStorage.setItem('admin_user', JSON.stringify(res.user));
+        onUserUpdated(res.user);
+      }
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setProfileMsg('Your username, email, and password changes have been saved!');
+      if (isAdmin) await loadUsers();
+    } catch (err: any) {
+      setProfileError(err?.message || 'Unable to update your account.');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const resetUserForm = () => {
+    setEditingUser(null);
+    setUName('');
+    setUEmail('');
+    setUPassword('');
+    setURoleId(7);
+    setUActive(1);
+    setUserMsg('');
+    setUserError('');
+  };
+
+  const startEditUser = (u: AuthUser) => {
+    setEditingUser(u);
+    setUName(u.name || '');
+    setUEmail(u.email || '');
+    setUPassword('');
+    setURoleId(Number(u.role_id || (u.role === 'Super Admin' ? 1 : 7)));
+    setUActive(u.active ? 1 : 0);
+    setUserMsg('');
+    setUserError('');
+  };
+
+  const saveTeamUser = async (e: any) => {
+    e.preventDefault();
+    setUserMsg('');
+    setUserError('');
+    if (!editingUser && uPassword.length < 6) {
+      setUserError('Password must be at least 6 characters for a new account.');
+      return;
+    }
+    if (editingUser && uPassword && uPassword.length < 6) {
+      setUserError('New password must be at least 6 characters.');
+      return;
+    }
+    setSavingUser(true);
+    try {
+      if (editingUser) {
+        await api(`/api/admin/users/${editingUser.id}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            name: uName.trim(),
+            email: uEmail.trim(),
+            password: uPassword || undefined,
+            role_id: uRoleId,
+            active: uActive
+          })
+        });
+        setUserMsg(`Updated account for ${uName.trim()}.`);
+      } else {
+        await api('/api/admin/users', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: uName.trim(),
+            email: uEmail.trim(),
+            password: uPassword,
+            role_id: uRoleId
+          })
+        });
+        setUserMsg(`Created ${uRoleId === 1 ? 'Admin' : 'Editor'} account for ${uName.trim()}.`);
+      }
+      resetUserForm();
+      await loadUsers();
+      const me = await api('/api/auth/me');
+      localStorage.setItem('admin_user', JSON.stringify(me));
+      onUserUpdated(me);
+    } catch (err: any) {
+      setUserError(err?.message || 'Failed to save user account.');
+    } finally {
+      setSavingUser(false);
+    }
+  };
+
+  const removeTeamUser = async (u: AuthUser) => {
+    if (!window.confirm(`Delete account "${u.name}" (${u.email})?`)) return;
+    setUserMsg('');
+    setUserError('');
+    try {
+      await api(`/api/admin/users/${u.id}`, { method: 'DELETE' });
+      setUserMsg(`Deleted account ${u.email}.`);
+      await loadUsers();
+    } catch (err: any) {
+      setUserError(err?.message || 'Failed to delete user.');
+    }
+  };
+
+  return (
+    <div className="admin-content">
+      <div className="admin-heading">
+        <div>
+          <h1>My Account & Credentials</h1>
+          <p>
+            Signed in as <strong>{currentUser.name}</strong> ({currentUser.role || 'Staff'}). Update
+            your username, email address, or password below.
+          </p>
+        </div>
+      </div>
+
+      {!isAdmin && (
+        <div className="panel" style={{ marginBottom: 18, borderLeft: '4px solid #16a34a' }}>
+          <strong>Editor Access Scope:</strong> You have limited access to <strong>Products</strong>,{' '}
+          <strong>Projects</strong>, <strong>Installations</strong>, and your own{' '}
+          <strong>Account</strong> settings. Financial overview, POS billing, expenses, suppliers,
+          store settings, and backups are restricted to Admin only.
+        </div>
+      )}
+
+      <form className="panel form-grid" onSubmit={saveMyProfile}>
+        <div style={{ gridColumn: '1 / -1' }}>
+          <h3 style={{ margin: '0 0 4px' }}>Profile & Login Settings</h3>
+          <p style={{ margin: 0, color: '#64748b', fontSize: 13 }}>
+            Both Admin and Editor can update their own username, email, and password here.
+          </p>
+        </div>
+        {profileError && (
+          <div className="form-error" style={{ gridColumn: '1 / -1' }}>
+            {profileError}
+          </div>
+        )}
+        {profileMsg && (
+          <div
+            style={{
+              gridColumn: '1 / -1',
+              padding: '10px 14px',
+              borderRadius: 10,
+              background: '#ecfdf5',
+              color: '#065f46',
+              border: '1px solid #a7f3d0',
+              fontWeight: 600
+            }}
+          >
+            {profileMsg}
+          </div>
+        )}
+        <label>
+          Username / Display Name
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g., Super Admin or Editor"
+            required
+          />
+        </label>
+        <label>
+          Login Email
+          <input
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="user@salmanelectronics.pk"
+            required
+          />
+        </label>
+        <label>
+          Current Password (only needed to change password)
+          <input
+            type="password"
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+            placeholder="Leave blank to keep existing password"
+          />
+        </label>
+        <label>
+          New Password (min 6 characters)
+          <input
+            type="password"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            placeholder="Enter new password"
+          />
+        </label>
+        <label>
+          Confirm New Password
+          <input
+            type="password"
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+            placeholder="Repeat new password"
+          />
+        </label>
+        <div className="row" style={{ alignItems: 'end' }}>
+          <button className="btn btn-primary" disabled={savingProfile}>
+            {savingProfile ? 'Saving...' : 'Save Account Changes'}
+          </button>
+        </div>
+      </form>
+
+      {isAdmin && (
+        <>
+          <form className="panel form-grid" onSubmit={saveTeamUser} style={{ marginTop: 22 }}>
+            <div style={{ gridColumn: '1 / -1' }}>
+              <h3 style={{ margin: '0 0 4px' }}>
+                {editingUser ? `Edit User: ${editingUser.name}` : 'Create Editor or Admin Account'}
+              </h3>
+              <p style={{ margin: 0, color: '#64748b', fontSize: 13 }}>
+                Manage Admin and Editor login credentials. Editors can manage Products, Projects,
+                and Installations, and change their own username, email, and password.
+              </p>
+            </div>
+            {userError && (
+              <div className="form-error" style={{ gridColumn: '1 / -1' }}>
+                {userError}
+              </div>
+            )}
+            {userMsg && (
+              <div
+                style={{
+                  gridColumn: '1 / -1',
+                  padding: '10px 14px',
+                  borderRadius: 10,
+                  background: '#ecfdf5',
+                  color: '#065f46',
+                  border: '1px solid #a7f3d0',
+                  fontWeight: 600
+                }}
+              >
+                {userMsg}
+              </div>
+            )}
+            <label>
+              Username
+              <input
+                value={uName}
+                onChange={(e) => setUName(e.target.value)}
+                placeholder="e.g., Shop Editor"
+                required
+              />
+            </label>
+            <label>
+              Email
+              <input
+                type="email"
+                value={uEmail}
+                onChange={(e) => setUEmail(e.target.value)}
+                placeholder="editor@salmanelectronics.pk"
+                required
+              />
+            </label>
+            <label>
+              Role
+              <select value={uRoleId} onChange={(e) => setURoleId(Number(e.target.value))}>
+                <option value={7}>Editor (Limited: Products, Projects, Installations)</option>
+                <option value={1}>Super Admin (Full Access)</option>
+              </select>
+            </label>
+            <label>
+              {editingUser ? 'New Password (optional)' : 'Password (min 6 characters)'}
+              <input
+                type="password"
+                value={uPassword}
+                onChange={(e) => setUPassword(e.target.value)}
+                placeholder={editingUser ? 'Leave blank to keep current password' : 'Enter password'}
+                required={!editingUser}
+              />
+            </label>
+            {editingUser && (
+              <label>
+                Account Status
+                <select value={uActive} onChange={(e) => setUActive(Number(e.target.value))}>
+                  <option value={1}>Active</option>
+                  <option value={0}>Disabled</option>
+                </select>
+              </label>
+            )}
+            <div className="row" style={{ alignItems: 'end', gap: 8 }}>
+              <button className="btn btn-primary" disabled={savingUser}>
+                {savingUser ? 'Saving...' : editingUser ? 'Update Account' : 'Create Account'}
+              </button>
+              {editingUser && (
+                <button type="button" className="btn btn-soft" onClick={resetUserForm}>
+                  Cancel
+                </button>
+              )}
+            </div>
+          </form>
+
+          <div className="table-wrap panel" style={{ marginTop: 18 }}>
+            <h3 style={{ margin: '0 0 12px' }}>Admin & Editor Accounts</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>Username</th>
+                  <th>Email</th>
+                  <th>Role</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {users.map((u) => (
+                  <tr key={u.id}>
+                    <td>
+                      <strong>{u.name}</strong>
+                      {u.id === currentUser.id && (
+                        <span className="badge" style={{ marginLeft: 8 }}>
+                          You
+                        </span>
+                      )}
+                    </td>
+                    <td>{u.email}</td>
+                    <td>{u.role || (u.role_id === 1 ? 'Super Admin' : 'Editor')}</td>
+                    <td>{u.active ? 'Active' : 'Disabled'}</td>
+                    <td>
+                      <div className="row" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-soft btn-sm"
+                          onClick={() => startEditUser(u)}
+                        >
+                          <Pencil size={13} /> Edit
+                        </button>
+                        {u.id !== currentUser.id && (
+                          <button
+                            type="button"
+                            className="btn btn-soft btn-sm"
+                            style={{ color: '#b91c1c' }}
+                            onClick={() => removeTeamUser(u)}
+                          >
+                            <Trash2 size={13} /> Delete
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {!loadingUsers && !users.length && (
+                  <tr>
+                    <td colSpan={5} className="empty-cell">
+                      No accounts found.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -5417,7 +7967,11 @@ export default function App() {
         path="*"
         element={
           <>
-            <Header cartCount={cart.reduce((n, i) => n + i.quantity, 0)} settings={settings} />
+            <Header
+              cartCount={cart.reduce((n, i) => n + i.quantity, 0)}
+              settings={settings}
+              categories={categories}
+            />
             <Routes>
               <Route
                 path="/"
@@ -5450,10 +8004,10 @@ export default function App() {
                 path="/checkout"
                 element={<Checkout cart={cart} setCart={setCart} settings={settings} />}
               />
-              <Route path="/about" element={<SimplePage kind="about" />} />
+              <Route path="/about" element={<SimplePage kind="about" settings={settings} />} />
               <Route path="/services" element={<InstallationPage settings={settings} />} />
               <Route path="/projects" element={<ProjectsPage settings={settings} />} />
-              <Route path="/contact" element={<SimplePage kind="contact" />} />
+              <Route path="/contact" element={<SimplePage kind="contact" settings={settings} />} />
             </Routes>
             <Footer settings={settings} />
             <WhatsApp settings={settings} />
