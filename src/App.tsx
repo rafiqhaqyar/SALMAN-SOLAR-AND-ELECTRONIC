@@ -2076,6 +2076,11 @@ type AuthUser = {
 
 const EDITOR_ALLOWED_TABS = new Set(['Products', 'Projects', 'Installations', 'Account']);
 
+type AdminNotify = (
+  text: string,
+  opts?: { returnToMain?: boolean; delayMs?: number }
+) => void;
+
 function Admin({
   settings,
   onDataChange
@@ -2085,6 +2090,10 @@ function Admin({
 }) {
   const nav = useNavigate();
   const [tab, setTab] = useState('Products');
+  const [returnTab, setReturnTab] = useState('Products');
+  const [adminNotice, setAdminNotice] = useState<{ id: number; text: string } | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const returnTimerRef = useRef<number | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => {
     try {
       const saved = localStorage.getItem('admin_user');
@@ -2100,6 +2109,56 @@ function Admin({
   const [menu, setMenu] = useState(false);
 
   const isAdmin = currentUser?.role === 'Super Admin';
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+      if (returnTimerRef.current) window.clearTimeout(returnTimerRef.current);
+    };
+  }, []);
+
+  const switchTab = useCallback(
+    (nextTab: string) => {
+      if (returnTimerRef.current) {
+        window.clearTimeout(returnTimerRef.current);
+        returnTimerRef.current = null;
+      }
+      if (nextTab !== tab && tab !== 'Settings' && tab !== 'Account') {
+        setReturnTab(tab);
+      }
+      setTab(nextTab);
+      setMenu(false);
+    },
+    [tab]
+  );
+
+  const resolveReturnTab = useCallback(() => {
+    if (isAdmin) {
+      return returnTab && returnTab !== 'Settings' && returnTab !== 'Account'
+        ? returnTab
+        : 'Overview';
+    }
+    return EDITOR_ALLOWED_TABS.has(returnTab) && returnTab !== 'Account' ? returnTab : 'Products';
+  }, [isAdmin, returnTab]);
+
+  const notifyAdmin: AdminNotify = useCallback(
+    (text, opts) => {
+      if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+      if (returnTimerRef.current) window.clearTimeout(returnTimerRef.current);
+      setAdminNotice({ id: Date.now(), text });
+      noticeTimerRef.current = window.setTimeout(() => {
+        setAdminNotice(null);
+      }, 4500);
+      if (opts?.returnToMain) {
+        const target = resolveReturnTab();
+        returnTimerRef.current = window.setTimeout(() => {
+          setTab(target);
+          returnTimerRef.current = null;
+        }, opts.delayMs ?? 900);
+      }
+    },
+    [resolveReturnTab]
+  );
 
   const loadAdminCatalog = useCallback(async () => {
     const me = await api('/api/auth/me');
@@ -2180,10 +2239,7 @@ function Admin({
           {navItems.map(([name, Icon]: any) => (
             <button
               className={tab === name ? 'active' : ''}
-              onClick={() => {
-                setTab(name);
-                setMenu(false);
-              }}
+              onClick={() => switchTab(name)}
               key={name}
             >
               <Icon /> {name}
@@ -2195,6 +2251,20 @@ function Admin({
         </button>
       </aside>
       <main className="admin-main">
+        {adminNotice && (
+          <div className="admin-toast no-print" role="status" aria-live="polite" key={adminNotice.id}>
+            <CheckCircle2 size={18} />
+            <span className="admin-toast-text">{adminNotice.text}</span>
+            <button
+              type="button"
+              className="admin-toast-close"
+              onClick={() => setAdminNotice(null)}
+              aria-label="Dismiss message"
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
         <header className="admin-top no-print">
           <button className="menu-btn" onClick={() => setMenu(!menu)}>
             <Menu />
@@ -2206,15 +2276,15 @@ function Admin({
             <strong>{tab}</strong>
           </div>
           <div className="admin-top-actions">
-            <button className="btn btn-soft btn-sm" onClick={() => setTab('Account')}>
+            <button className="btn btn-soft btn-sm" onClick={() => switchTab('Account')}>
               <ShieldCheck size={15} /> Account
             </button>
             {isAdmin && (
               <>
-                <button className="btn btn-soft btn-sm" onClick={() => setTab('Settings')}>
+                <button className="btn btn-soft btn-sm" onClick={() => switchTab('Settings')}>
                   <Settings size={15} /> Settings
                 </button>
-                <button className="btn btn-soft btn-sm" onClick={() => setTab('QR Code')}>
+                <button className="btn btn-soft btn-sm" onClick={() => switchTab('QR Code')}>
                   <QrCode size={15} /> Print QR
                 </button>
               </>
@@ -2231,13 +2301,19 @@ function Admin({
             setPeriod={setPeriod}
             settings={settings}
             onCleaned={refreshAll}
+            onNotify={notifyAdmin}
           />
         )}
         {tab === 'Products' && (
-          <AdminProducts products={products} categories={categories} refresh={refreshAll} />
+          <AdminProducts
+            products={products}
+            categories={categories}
+            refresh={refreshAll}
+            onNotify={notifyAdmin}
+          />
         )}
-        {tab === 'Projects' && <AdminProjects />}
-        {tab === 'Installations' && <AdminInstallations />}
+        {tab === 'Projects' && <AdminProjects onNotify={notifyAdmin} />}
+        {tab === 'Installations' && <AdminInstallations onNotify={notifyAdmin} />}
         {isAdmin && tab === 'QR Code' && <AdminQR settings={settings} />}
         {isAdmin && tab === 'POS' && (
           <AdminPOS
@@ -2248,26 +2324,32 @@ function Admin({
           />
         )}
         {isAdmin && tab === 'Inventory' && (
-          <AdminInventory categories={categories} refreshCatalog={refreshAll} />
+          <AdminInventory categories={categories} refreshCatalog={refreshAll} onNotify={notifyAdmin} />
         )}
-        {isAdmin && tab === 'Orders' && <AdminOrders />}
+        {isAdmin && tab === 'Orders' && <AdminOrders onNotify={notifyAdmin} />}
         {isAdmin && tab === 'Customers' && <AdminCustomers />}
-        {isAdmin && tab === 'Expenses' && <AdminExpenses />}
+        {isAdmin && tab === 'Expenses' && <AdminExpenses onNotify={notifyAdmin} />}
         {isAdmin && tab === 'Settings' && (
           <AdminSettings
             onSaved={onDataChange}
-            onOpenQR={() => setTab('QR Code')}
-            onOpenBackup={() => setTab('Backup')}
+            onOpenQR={() => switchTab('QR Code')}
+            onOpenBackup={() => switchTab('Backup')}
+            onBack={() => switchTab(resolveReturnTab())}
+            onNotify={notifyAdmin}
           />
         )}
-        {isAdmin && tab === 'Backup' && <AdminBackup onRestored={refreshAll} />}
+        {isAdmin && tab === 'Backup' && (
+          <AdminBackup onRestored={refreshAll} onNotify={notifyAdmin} />
+        )}
         {isAdmin && tab === 'Suppliers' && (
-          <AdminSuppliers products={products} refreshCatalog={refreshAll} />
+          <AdminSuppliers products={products} refreshCatalog={refreshAll} onNotify={notifyAdmin} />
         )}
         {tab === 'Account' && currentUser && (
           <AdminAccount
             currentUser={currentUser}
             onUserUpdated={(updated) => setCurrentUser(updated)}
+            onBack={() => switchTab(resolveReturnTab())}
+            onNotify={notifyAdmin}
           />
         )}
       </main>
@@ -2309,13 +2391,15 @@ function Overview({
   period,
   setPeriod,
   settings,
-  onCleaned
+  onCleaned,
+  onNotify
 }: {
   data: any;
   period: string;
   setPeriod: (p: string) => void;
   settings: SiteSettings;
   onCleaned: () => Promise<void>;
+  onNotify?: AdminNotify;
 }) {
   const [savedReports, setSavedReports] = useState<any[]>([]);
   const [reportMsg, setReportMsg] = useState('');
@@ -2366,6 +2450,7 @@ function Overview({
       }
       setShowCleanBox(false);
       setReportMsg(res.message || 'Overview records cleaned successfully! Stock amount preserved.');
+      onNotify?.('Done! Overview records cleaned.');
     } catch (err: any) {
       setReportErr(err.message || 'Could not clean overview records');
     } finally {
@@ -2377,6 +2462,7 @@ function Overview({
     if (!confirm('Delete this saved monthly report?')) return;
     await api(`/api/admin/reports/monthly/${id}`, { method: 'DELETE' });
     loadReports();
+    onNotify?.('Done! Monthly report deleted.');
   };
 
   const calculateStockValuation = async () => {
@@ -2439,6 +2525,7 @@ function Overview({
         })
       });
       setReportMsg(res.message || 'Monthly report saved!');
+      onNotify?.('Done! Monthly report saved.');
       loadReports();
     } finally {
       setSavingReport(false);
@@ -2889,11 +2976,13 @@ function Overview({
 function AdminProducts({
   products,
   categories,
-  refresh
+  refresh,
+  onNotify
 }: {
   products: Product[];
   categories: Category[];
   refresh: () => Promise<void>;
+  onNotify?: AdminNotify;
 }) {
   const [selectedCat, setSelectedCat] = useState<'all' | 'uncategorized' | number>('all');
   const [search, setSearch] = useState('');
@@ -3078,6 +3167,7 @@ function AdminProducts({
     };
 
     try {
+      const wasEditing = Boolean(editing?.id);
       if (editing?.id) {
         await api(`/api/admin/products/${editing.id}`, {
           method: 'PUT',
@@ -3091,6 +3181,7 @@ function AdminProducts({
       }
       setEditing(null);
       await refresh();
+      onNotify?.(wasEditing ? 'Done! Product updated.' : 'Done! Product added.');
     } catch (err: any) {
       setProdError(err.message || 'Failed to save product');
     } finally {
@@ -3103,6 +3194,7 @@ function AdminProducts({
     await api(`/api/admin/products/${p.id}`, { method: 'DELETE' });
     if (editing?.id === p.id) setEditing(null);
     await refresh();
+    onNotify?.('Done! Product deleted.');
   };
 
   const applyQuickRestock = async (e: React.FormEvent) => {
@@ -3128,6 +3220,7 @@ function AdminProducts({
       setRestockQty(5);
       setRestockNote('');
       await refresh();
+      onNotify?.('Done! Product stock updated.');
     } catch (err: any) {
       setProdError(err.message || 'Could not update stock');
     } finally {
@@ -3180,6 +3273,7 @@ function AdminProducts({
       sort_order: Number(f.get('sort_order') || 0)
     };
     try {
+      const wasEditing = Boolean(catForm?.id);
       if (catForm?.id) {
         await api(`/api/admin/categories/${catForm.id}`, {
           method: 'PUT',
@@ -3194,6 +3288,7 @@ function AdminProducts({
       }
       setCatForm(null);
       await refresh();
+      onNotify?.(wasEditing ? 'Done! Category updated.' : 'Done! Category added.');
     } catch (err: any) {
       setCatError(err.message || 'Failed to save category');
     } finally {
@@ -3211,6 +3306,7 @@ function AdminProducts({
     if (selectedCat === cat.id) setSelectedCat('all');
     if (catForm?.id === cat.id) setCatForm(null);
     await refresh();
+    onNotify?.('Done! Category deleted.');
   };
 
   return (
@@ -4134,7 +4230,7 @@ function MediaAttachments({
   );
 }
 
-function AdminProjects() {
+function AdminProjects({ onNotify }: { onNotify?: AdminNotify }) {
   const [categories, setCategories] = useState<ProjectCategory[]>([]);
   const [projects, setProjects] = useState<CompletedProject[]>([]);
   const [selectedCat, setSelectedCat] = useState<'all' | 'uncategorized' | number>('all');
@@ -4218,6 +4314,7 @@ function AdminProjects() {
       sort_order: Number(f.get('sort_order') || 0)
     };
     try {
+      const wasEditing = Boolean(catForm?.id);
       if (catForm?.id) {
         await api(`/api/admin/project-categories/${catForm.id}`, {
           method: 'PUT',
@@ -4232,6 +4329,7 @@ function AdminProjects() {
       }
       setCatForm(null);
       await load();
+      onNotify?.(wasEditing ? 'Done! Project category updated.' : 'Done! Project category added.');
     } catch (err: any) {
       setCatError(err.message || 'Failed to save project category');
     } finally {
@@ -4245,6 +4343,7 @@ function AdminProjects() {
     if (selectedCat === cat.id) setSelectedCat('all');
     if (catForm?.id === cat.id) setCatForm(null);
     await load();
+    onNotify?.('Done! Project category deleted.');
   };
 
   const saveProject = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -4265,6 +4364,7 @@ function AdminProjects() {
       featured: f.get('featured') === 'on'
     };
     try {
+      const wasEditing = Boolean(editing?.id);
       if (editing?.id) {
         await api(`/api/admin/projects/${editing.id}`, {
           method: 'PUT',
@@ -4278,6 +4378,7 @@ function AdminProjects() {
       }
       setEditing(null);
       await load();
+      onNotify?.(wasEditing ? 'Done! Project updated.' : 'Done! Project added.');
     } catch (err: any) {
       setProjError(err.message || 'Failed to save completed project');
     } finally {
@@ -4290,6 +4391,7 @@ function AdminProjects() {
     await api(`/api/admin/projects/${p.id}`, { method: 'DELETE' });
     if (editing?.id === p.id) setEditing(null);
     await load();
+    onNotify?.('Done! Project deleted.');
   };
 
   return (
@@ -4623,7 +4725,7 @@ function AdminProjects() {
   );
 }
 
-function AdminInstallations() {
+function AdminInstallations({ onNotify }: { onNotify?: AdminNotify }) {
   const [subTab, setSubTab] = useState<'gallery' | 'requests'>('requests');
   const [gallery, setGallery] = useState<InstallationItem[]>([]);
   const [requests, setRequests] = useState<any[]>([]);
@@ -4701,6 +4803,7 @@ function AdminInstallations() {
       sort_order: Number(f.get('sort_order') || 0)
     };
     try {
+      const wasEditing = Boolean(editingItem?.id);
       if (editingItem?.id) {
         await api(`/api/admin/installation-gallery/${editingItem.id}`, {
           method: 'PUT',
@@ -4714,6 +4817,9 @@ function AdminInstallations() {
       }
       setEditingItem(null);
       await load();
+      onNotify?.(
+        wasEditing ? 'Done! Installation item updated.' : 'Done! Installation item added.'
+      );
     } catch (err: any) {
       setError(err.message || 'Failed to save installation item');
     }
@@ -4723,6 +4829,7 @@ function AdminInstallations() {
     if (!confirm(`Delete "${item.title}"?`)) return;
     await api(`/api/admin/installation-gallery/${item.id}`, { method: 'DELETE' });
     await load();
+    onNotify?.('Done! Installation item deleted.');
   };
 
   const updateRequest = async (id: number, status: string) => {
@@ -4732,12 +4839,14 @@ function AdminInstallations() {
       body: JSON.stringify({ ...reqObj, status })
     });
     setRequests((prev) => prev.map((r) => (r.id === id ? { ...r, status } : r)));
+    onNotify?.('Done! Installation status updated.');
   };
 
   const deleteRequest = async (id: number) => {
     if (!confirm('Delete this installation request?')) return;
     await api(`/api/admin/installations/${id}`, { method: 'DELETE' });
     setRequests((prev) => prev.filter((r) => r.id !== id));
+    onNotify?.('Done! Installation request deleted.');
   };
 
   return (
@@ -5119,7 +5228,7 @@ function AdminQR({ settings }: { settings: SiteSettings }) {
   );
 }
 
-function AdminOrders() {
+function AdminOrders({ onNotify }: { onNotify?: AdminNotify }) {
   const [categoryTab, setCategoryTab] = useState<'website' | 'installations' | 'pos'>('website');
   const [orders, setOrders] = useState<any[]>([]);
   const [installations, setInstallations] = useState<any[]>([]);
@@ -5146,6 +5255,7 @@ function AdminOrders() {
   const updateOrderStatus = async (id: number, status: string) => {
     await api(`/api/admin/orders/${id}/status`, { method: 'PUT', body: JSON.stringify({ status }) });
     setOrders((v) => v.map((o) => (o.id === id ? { ...o, status } : o)));
+    onNotify?.('Done! Order status updated.');
   };
 
   const updateInstallStatus = async (id: number, status: string) => {
@@ -5155,12 +5265,14 @@ function AdminOrders() {
       body: JSON.stringify({ ...item, status })
     });
     setInstallations((v) => v.map((x) => (x.id === id ? { ...x, status } : x)));
+    onNotify?.('Done! Installation status updated.');
   };
 
   const deleteInstall = async (id: number) => {
     if (!confirm('Delete this installation request?')) return;
     await api(`/api/admin/installations/${id}`, { method: 'DELETE' });
     setInstallations((v) => v.filter((x) => x.id !== id));
+    onNotify?.('Done! Installation request deleted.');
   };
 
   return (
@@ -5412,7 +5524,7 @@ const EXPENSE_CATEGORIES = [
   'Other Expense'
 ];
 
-function AdminExpenses() {
+function AdminExpenses({ onNotify }: { onNotify?: AdminNotify }) {
   const [expenses, setExpenses] = useState<any[]>([]);
   const [selectedCat, setSelectedCat] = useState('Shop Rent');
   const [customCat, setCustomCat] = useState('');
@@ -5445,12 +5557,14 @@ function AdminExpenses() {
     formEl.reset();
     setCustomCat('');
     setMsg(`Expense recorded under "${category}" for ${dateValue}.`);
+    onNotify?.('Done! Expense recorded.');
     load();
   };
 
   const removeExpense = async (id: number) => {
     if (!confirm('Delete this expense record?')) return;
     await api(`/api/admin/expenses/${id}`, { method: 'DELETE' });
+    onNotify?.('Done! Expense deleted.');
     load();
   };
 
@@ -5648,11 +5762,15 @@ function AdminExpenses() {
 function AdminSettings({
   onSaved,
   onOpenQR,
-  onOpenBackup
+  onOpenBackup,
+  onBack,
+  onNotify
 }: {
   onSaved: () => void;
   onOpenQR: () => void;
   onOpenBackup: () => void;
+  onBack?: () => void;
+  onNotify?: AdminNotify;
 }) {
   const [form, setForm] = useState<SiteSettings>({
     company_name: '',
@@ -5720,9 +5838,8 @@ function AdminSettings({
         body: JSON.stringify(form)
       });
       onSaved();
-      setSavedMsg(
-        'Profile, company information, and website logo have been updated across the website and POS bills!'
-      );
+      setSavedMsg('Your profile info has been changed. Returning...');
+      onNotify?.('Your profile info has been changed.', { returnToMain: true });
     } catch (err: any) {
       setErrMsg(err.message || 'Failed to save settings');
     } finally {
@@ -5738,6 +5855,11 @@ function AdminSettings({
           <p>Edit shop profile, company details, phone, email, logo, and catalog QR settings</p>
         </div>
         <div className="admin-head-actions">
+          {onBack && (
+            <button type="button" className="btn btn-soft" onClick={onBack}>
+              Back
+            </button>
+          )}
           <button type="button" className="btn btn-soft" onClick={onOpenBackup}>
             <Database size={16} /> Database Backup
           </button>
@@ -6361,10 +6483,12 @@ function AdminPOS({
 
 function AdminInventory({
   categories,
-  refreshCatalog
+  refreshCatalog,
+  onNotify
 }: {
   categories: Category[];
   refreshCatalog: () => Promise<void>;
+  onNotify?: AdminNotify;
 }) {
   const [subTab, setSubTab] = useState<'stock' | 'movements'>('stock');
   const [products, setProducts] = useState<Product[]>([]);
@@ -6431,6 +6555,7 @@ function AdminInventory({
       setAdjNote('');
       await loadInventory();
       await refreshCatalog();
+      onNotify?.('Done! Inventory stock updated.');
     } catch (err: any) {
       setAdjError(err.message || 'Stock adjustment failed');
     } finally {
@@ -6705,7 +6830,13 @@ function AdminInventory({
   );
 }
 
-function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
+function AdminBackup({
+  onRestored,
+  onNotify
+}: {
+  onRestored: () => Promise<void>;
+  onNotify?: AdminNotify;
+}) {
   const [snapshots, setSnapshots] = useState<
     Array<{ name: string; fullPath?: string; size: number; created_at: string }>
   >([]);
@@ -6750,6 +6881,7 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
       });
       setBackupDir(res.backup_dir || '');
       setMsg(res.message || `SSD backup folder saved: ${res.backup_dir}`);
+      onNotify?.('Done! Backup folder updated.');
       await loadBackupState();
     } catch (error: any) {
       setErr(error.message || 'Could not set SSD backup folder');
@@ -6805,6 +6937,7 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
           } projects, ${r.counts.orders ?? 0} orders, ${r.counts.sales ?? 0} POS sales backed up.`
         : '';
       setMsg(`Backup saved to SSD successfully! Location: ${r.fullPath || r.filename}${kb}${summary}`);
+      onNotify?.('Done! Backup saved.');
       await loadBackupState();
     } catch (e: any) {
       setErr(e.message || 'Could not save backup to SSD');
@@ -6841,6 +6974,7 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
           r.restoredCounts?.categories ?? 0
         }, Projects: ${r.restoredCounts?.completed_projects ?? 0}.`
       );
+      onNotify?.('Done! Database restored from backup.');
     } catch (error: any) {
       setErr(error.message || 'Failed to restore database from file');
     } finally {
@@ -6872,6 +7006,7 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
           r.restoredCounts?.categories ?? 0
         }, Projects: ${r.restoredCounts?.completed_projects ?? 0}.`
       );
+      onNotify?.('Done! Database restored from backup.');
     } catch (error: any) {
       setErr(error.message || 'Restore failed');
     } finally {
@@ -6888,6 +7023,7 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
         method: 'DELETE'
       });
       setMsg(res.message || `Deleted ${filename}`);
+      onNotify?.('Done! Backup deleted.');
       await loadBackupState();
     } catch (error: any) {
       setErr(error.message || 'Could not delete snapshot');
@@ -7101,10 +7237,12 @@ function AdminBackup({ onRestored }: { onRestored: () => Promise<void> }) {
 
 function AdminSuppliers({
   products,
-  refreshCatalog
+  refreshCatalog,
+  onNotify
 }: {
   products: Product[];
   refreshCatalog: () => Promise<void>;
+  onNotify?: AdminNotify;
 }) {
   const [subTab, setSubTab] = useState<'suppliers' | 'purchases'>('suppliers');
   const [suppliers, setSuppliers] = useState<any[]>([]);
@@ -7145,6 +7283,7 @@ function AdminSuppliers({
       balance: Number(f.get('balance') || 0)
     };
     try {
+      const wasEditing = Boolean(editing?.id);
       if (editing?.id) {
         await api(`/api/admin/suppliers/${editing.id}`, {
           method: 'PUT',
@@ -7160,6 +7299,7 @@ function AdminSuppliers({
       }
       setEditing(null);
       await load();
+      onNotify?.(wasEditing ? 'Done! Supplier updated.' : 'Done! Supplier added.');
     } catch (error: any) {
       setErr(error.message || 'Could not save supplier');
     }
@@ -7169,6 +7309,7 @@ function AdminSuppliers({
     if (!confirm(`Delete supplier "${s.name}"?`)) return;
     await api(`/api/admin/suppliers/${s.id}`, { method: 'DELETE' });
     await load();
+    onNotify?.('Done! Supplier deleted.');
   };
 
   const handleSelectPurchaseProduct = (idStr: string) => {
@@ -7201,6 +7342,7 @@ function AdminSuppliers({
         })
       });
       setMsg(res.message || 'Supplier purchase saved and product stock increased!');
+      onNotify?.('Done! Purchase recorded and stock updated.');
       setPoInvoice('');
       setPoQty(5);
       await load();
@@ -7469,10 +7611,14 @@ function AdminSuppliers({
 
 function AdminAccount({
   currentUser,
-  onUserUpdated
+  onUserUpdated,
+  onBack,
+  onNotify
 }: {
   currentUser: AuthUser;
   onUserUpdated: (user: AuthUser) => void;
+  onBack?: () => void;
+  onNotify?: AdminNotify;
 }) {
   const isAdmin = currentUser.role === 'Super Admin';
   const [name, setName] = useState(currentUser.name || '');
@@ -7557,7 +7703,8 @@ function AdminAccount({
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      setProfileMsg('Your username, email, and password changes have been saved!');
+      setProfileMsg('Your profile info has been changed. Returning...');
+      onNotify?.('Your profile info has been changed.', { returnToMain: true });
       if (isAdmin) await loadUsers();
     } catch (err: any) {
       setProfileError(err?.message || 'Unable to update your account.');
@@ -7614,6 +7761,7 @@ function AdminAccount({
           })
         });
         setUserMsg(`Updated account for ${uName.trim()}.`);
+        onNotify?.(`Done! Account updated for ${uName.trim()}.`);
       } else {
         await api('/api/admin/users', {
           method: 'POST',
@@ -7625,6 +7773,7 @@ function AdminAccount({
           })
         });
         setUserMsg(`Created ${uRoleId === 1 ? 'Admin' : 'Editor'} account for ${uName.trim()}.`);
+        onNotify?.(`Done! Account created for ${uName.trim()}.`);
       }
       resetUserForm();
       await loadUsers();
@@ -7645,6 +7794,7 @@ function AdminAccount({
     try {
       await api(`/api/admin/users/${u.id}`, { method: 'DELETE' });
       setUserMsg(`Deleted account ${u.email}.`);
+      onNotify?.('Done! Account deleted.');
       await loadUsers();
     } catch (err: any) {
       setUserError(err?.message || 'Failed to delete user.');
@@ -7661,6 +7811,13 @@ function AdminAccount({
             your username, email address, or password below.
           </p>
         </div>
+        {onBack && (
+          <div className="admin-head-actions">
+            <button type="button" className="btn btn-soft" onClick={onBack}>
+              Back
+            </button>
+          </div>
+        )}
       </div>
 
       {!isAdmin && (
