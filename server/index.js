@@ -7,6 +7,7 @@ import bcrypt from 'bcryptjs';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import { fileURLToPath } from 'url';
 import {
   pool,
   supabaseAuth,
@@ -16,6 +17,14 @@ import {
   assertDbConfigured,
   assertSupabaseAuthConfigured
 } from './lib/supabase.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const UPLOADS_DIR = path.join(ROOT_DIR, 'server', 'uploads');
+const BACKUPS_DIR = path.join(ROOT_DIR, 'server', 'backups');
+const MIGRATIONS_DIR = path.join(ROOT_DIR, 'supabase', 'migrations');
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
 
 const app = express();
 const port = Number(process.env.PORT || 5000);
@@ -151,7 +160,7 @@ async function ensureSchemaTables() {
   const { rows: existing } = await query("SELECT to_regclass('public.roles') AS tbl");
   if (existing[0]?.tbl) return;
 
-  const migrationsDir = path.resolve('supabase/migrations');
+  const migrationsDir = MIGRATIONS_DIR;
   const files = fs
     .readdirSync(migrationsDir)
     .filter((f) => f.endsWith('.sql'))
@@ -293,7 +302,7 @@ async function initDatabase() {
   // Ensure default seed data exists if categories table is empty
   const { rows: catCountRows } = await query('SELECT COUNT(*)::int AS count FROM public.categories');
   if (!catCountRows[0]?.count) {
-    const seedPath = path.resolve('supabase/migrations/004_seed_defaults.sql');
+    const seedPath = path.join(MIGRATIONS_DIR, '004_seed_defaults.sql');
     if (fs.existsSync(seedPath)) {
       await pool.query(fs.readFileSync(seedPath, 'utf8'));
     }
@@ -321,7 +330,7 @@ app.use(
   })
 );
 app.use(express.json({ limit: '5mb' }));
-app.use('/uploads', express.static('server/uploads', { dotfiles: 'deny', fallthrough: false }));
+app.use('/uploads', express.static(UPLOADS_DIR, { dotfiles: 'deny', fallthrough: false }));
 app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false }));
 
 const loginLimiter = rateLimit({
@@ -332,11 +341,11 @@ const loginLimiter = rateLimit({
   message: { message: 'Too many login attempts. Please wait 15 minutes and try again.' }
 });
 
-fs.mkdirSync('server/uploads', { recursive: true });
-fs.mkdirSync('server/backups', { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(BACKUPS_DIR, { recursive: true });
 
 const diskStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, 'server/uploads'),
+  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
     const safeBase = path
@@ -3389,7 +3398,7 @@ async function restoreDatabaseFromSnapshot(snapshot) {
   return restoredCounts;
 }
 
-const BACKUP_CONFIG_FILE = path.resolve('server/backup-config.json');
+const BACKUP_CONFIG_FILE = path.join(ROOT_DIR, 'server', 'backup-config.json');
 
 function getConfiguredDrives() {
   const candidates = ['C:\\', 'D:\\', 'E:\\', 'F:\\', 'G:\\'];
@@ -3420,7 +3429,7 @@ async function getBackupDir() {
       // ignore
     }
   }
-  const target = configured ? path.resolve(configured) : path.resolve('server/backups');
+  const target = configured ? path.resolve(configured) : BACKUPS_DIR;
   fs.mkdirSync(target, { recursive: true });
   return target;
 }
@@ -3430,7 +3439,7 @@ app.get('/api/admin/backup/config', auth, requireAdmin, async (_req, res) => {
     const backup_dir = await getBackupDir();
     res.json({
       backup_dir,
-      default_dir: path.resolve('server/backups'),
+      default_dir: BACKUPS_DIR,
       drives: getConfiguredDrives()
     });
   } catch (err) {
@@ -3441,7 +3450,7 @@ app.get('/api/admin/backup/config', auth, requireAdmin, async (_req, res) => {
 app.put('/api/admin/backup/config', auth, requireAdmin, async (req, res) => {
   try {
     const raw = String(req.body?.backup_dir || '').trim();
-    const target = raw ? path.resolve(raw) : path.resolve('server/backups');
+    const target = raw ? path.resolve(raw) : BACKUPS_DIR;
     fs.mkdirSync(target, { recursive: true });
     fs.accessSync(target, fs.constants.W_OK);
 
@@ -3594,11 +3603,10 @@ app.post(
 );
 
 // Serve built React frontend in production (Hostinger Node.js hosting)
-const distDir = path.resolve('dist');
-if (fs.existsSync(path.join(distDir, 'index.html'))) {
-  app.use(express.static(distDir));
+if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
+  app.use(express.static(DIST_DIR));
   app.get(/^(?!\/api(?:\/|$)|\/uploads(?:\/|$)).*/, (_req, res) => {
-    res.sendFile(path.join(distDir, 'index.html'));
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
   });
 }
 
