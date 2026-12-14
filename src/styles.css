@@ -333,11 +333,21 @@
   .cat-side-list{flex-direction:row;overflow-x:auto;gap:6px}
   .cat-side-btn{white-space:nowrap}
 }
+/* Sales & Payment Management */
+.sales-layout{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:18px;align-items:start;margin-bottom:18px}
+.sales-items-table input[type="number"]{width:88px;height:34px;border:1px solid var(--line);border-radius:5px;padding:0 8px}
+.pay-badge{display:inline-block;font-size:11px;font-weight:800;padding:3px 9px;border-radius:99px}
+.pay-badge.paid{background:var(--mint);color:var(--green)}
+.pay-badge.partial{background:#fff4db;color:#9a6700}
+.pay-badge.unpaid{background:#fdeaea;color:#b83232}
+.invoice-paper{max-width:740px}
+@media(max-width:1080px){.sales-layout{grid-template-columns:1fr}}
+
 @media print{
   .no-print{display:none!important}
   .admin-shell{background:#fff}
   .admin-main{margin-left:0!important}
   .admin-content{padding:0!important}
   .qr-workspace{display:block}
-  #printable-qr-poster,#printable-pos-receipt{box-shadow:none;border:0;margin:0 auto;page-break-inside:avoid}
+  #printable-qr-poster,#printable-pos-receipt,#printable-sales-invoice{box-shadow:none;border:0;margin:0 auto;page-break-inside:avoid}
 }

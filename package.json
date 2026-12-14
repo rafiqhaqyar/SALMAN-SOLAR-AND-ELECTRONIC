@@ -11,9 +11,9 @@
     "lint": "eslint ."
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
     "@vitejs/plugin-react": "latest",
     "bcryptjs": "latest",
-    "better-sqlite3": "latest",
     "cors": "latest",
     "dotenv": "latest",
     "express": "latest",
@@ -22,7 +22,7 @@
     "jsonwebtoken": "latest",
     "lucide-react": "latest",
     "multer": "latest",
-    "mysql2": "^3.26.1",
+    "pg": "^8.23.1",
     "qrcode": "^1.5.4",
     "react": "latest",
     "react-dom": "latest",

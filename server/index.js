@@ -3,26 +3,43 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
-import mysql from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import {
+  pool,
+  supabaseAuth,
+  supabaseAdmin,
+  query,
+  withTransaction,
+  assertDbConfigured,
+  assertSupabaseAuthConfigured
+} from './lib/supabase.js';
 
 const app = express();
 const port = Number(process.env.PORT || 5000);
-const jwtSecret = process.env.JWT_SECRET || 'development-only-secret-change-me';
+const storageBucket = String(process.env.SUPABASE_STORAGE_BUCKET || 'salman_electronics').trim();
 
-const dbConfig = {
-  host: process.env.DB_HOST || '127.0.0.1',
-  port: Number(process.env.DB_PORT || 3306),
-  user: process.env.DB_USER || 'root',
-  password: process.env.DB_PASSWORD ?? '',
-  database: process.env.DB_NAME || 'salman_electronics'
-};
+const ALLOWED_MEDIA_FOLDERS = new Set([
+  'products',
+  'categories',
+  'projects',
+  'installations',
+  'branding',
+  'banners',
+  'media'
+]);
 
-let pool;
+const ALLOWED_STAFF_ROLES = new Set([
+  'Super Admin',
+  'Editor',
+  'Manager',
+  'Sales Staff',
+  'Inventory Staff',
+  'Accountant',
+  'Installation Staff'
+]);
 
 const ALLOWED_SLUG_TABLES = new Set([
   'categories',
@@ -63,19 +80,52 @@ const parseMedia = (value) => {
   }
 };
 
+const toFlag = (v, fallback = 0) => {
+  if (v === undefined || v === null) return fallback;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  return Number(v) ? 1 : 0;
+};
+
 const formatProduct = (p) => ({
   ...p,
+  id: Number(p.id),
   category_id: p.category_id !== null && p.category_id !== undefined ? Number(p.category_id) : null,
+  category_parent_id:
+    p.category_parent_id !== null && p.category_parent_id !== undefined
+      ? Number(p.category_parent_id)
+      : null,
   purchase_price: Number(p.purchase_price || 0),
   selling_price: Number(p.selling_price || 0),
-  discount_price: p.discount_price !== null && p.discount_price !== undefined ? Number(p.discount_price) : null,
+  discount_price:
+    p.discount_price !== null && p.discount_price !== undefined ? Number(p.discount_price) : null,
   stock: Number(p.stock || 0),
   min_stock: Number(p.min_stock || 0),
-  featured: Number(p.featured || 0),
-  best_selling: Number(p.best_selling || 0),
-  published: Number(p.published ?? 1),
+  featured: toFlag(p.featured, 0),
+  best_selling: toFlag(p.best_selling, 0),
+  published: toFlag(p.published, 1),
   images: parseMedia(p.images),
   videos: parseMedia(p.videos)
+});
+
+const formatCompletedProject = (p) => ({
+  ...p,
+  id: Number(p.id),
+  category_id: p.category_id !== null && p.category_id !== undefined ? Number(p.category_id) : null,
+  featured: toFlag(p.featured, 0),
+  published: toFlag(p.published, 1),
+  images: parseMedia(p.images),
+  videos: parseMedia(p.videos)
+});
+
+const formatUser = (u) => ({
+  id: Number(u.id),
+  auth_user_id: u.auth_user_id || null,
+  name: u.name,
+  email: u.email,
+  role_id: u.role_id !== null && u.role_id !== undefined ? Number(u.role_id) : null,
+  active: toFlag(u.active, 1),
+  created_at: u.created_at,
+  role: u.role || ''
 });
 
 async function ensureUniqueSlug(table, baseName, excludeId = null) {
@@ -88,61 +138,99 @@ async function ensureUniqueSlug(table, baseName, excludeId = null) {
   while (true) {
     const params = excludeId ? [candidate, excludeId] : [candidate];
     const sql = excludeId
-      ? `SELECT id FROM \`${table}\` WHERE slug = ? AND id <> ? LIMIT 1`
-      : `SELECT id FROM \`${table}\` WHERE slug = ? LIMIT 1`;
-    const [rows] = await pool.query(sql, params);
+      ? `SELECT id FROM public."${table}" WHERE slug = $1 AND id <> $2 LIMIT 1`
+      : `SELECT id FROM public."${table}" WHERE slug = $1 LIMIT 1`;
+    const { rows } = await query(sql, params);
     if (!rows.length) return candidate;
     candidate = `${base}-${counter++}`;
   }
 }
 
 async function ensureSchemaTables() {
-  const bootstrapConn = await mysql.createConnection({
-    host: dbConfig.host,
-    port: dbConfig.port,
-    user: dbConfig.user,
-    password: dbConfig.password
-  });
+  assertDbConfigured();
+  const { rows: existing } = await query("SELECT to_regclass('public.roles') AS tbl");
+  if (existing[0]?.tbl) return;
 
-  await bootstrapConn.query(
-    `CREATE DATABASE IF NOT EXISTS \`${dbConfig.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
-  );
-  await bootstrapConn.end();
+  const migrationsDir = path.resolve('supabase/migrations');
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
 
-  if (!pool) {
-    pool = mysql.createPool({
-      ...dbConfig,
-      waitForConnections: true,
-      connectionLimit: 10,
-      queueLimit: 0,
-      multipleStatements: false
-    });
+  for (const file of files) {
+    const sqlText = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+    if (sqlText.trim()) {
+      await pool.query(sqlText);
+    }
   }
+}
 
-  const schemaSql = fs.readFileSync(path.resolve('server/schema.sql'), 'utf8');
-  const statements = schemaSql
-    .split(';')
-    .map((s) => s.trim())
-    .filter((s) => s && !/^CREATE DATABASE/i.test(s) && !/^USE /i.test(s));
-
-  for (const stmt of statements) {
-    await pool.query(stmt);
-  }
-
-  // Safely add parent_id and image_url to existing categories tables
-  const [catCols] = await pool.query(
-    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
-     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'categories'`,
-    [dbConfig.database]
-  );
-  const colNames = new Set(catCols.map((c) => c.COLUMN_NAME));
-  if (!colNames.has('parent_id')) {
-    await pool.query(
-      'ALTER TABLE categories ADD COLUMN parent_id INT NULL, ADD CONSTRAINT fk_categories_parent FOREIGN KEY (parent_id) REFERENCES categories(id) ON DELETE SET NULL'
+async function findAuthUserByEmail(email) {
+  if (!supabaseAdmin) return null;
+  let page = 1;
+  while (true) {
+    const { data, error } = await supabaseAdmin.auth.admin.listUsers({ page, perPage: 200 });
+    if (error) throw new Error(error.message);
+    const match = (data?.users || []).find(
+      (u) => String(u.email || '').toLowerCase() === email.toLowerCase()
     );
+    if (match) return match;
+    if (!data?.users || data.users.length < 200) return null;
+    page += 1;
   }
-  if (!colNames.has('image_url')) {
-    await pool.query('ALTER TABLE categories ADD COLUMN image_url TEXT');
+}
+
+async function ensureSupabaseAuthAccount({ email, password, name, roleId, active = true }) {
+  assertSupabaseAuthConfigured();
+  let authUser = await findAuthUserByEmail(email);
+  if (!authUser) {
+    const { data, error } = await supabaseAdmin.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      user_metadata: { name, role_id: roleId }
+    });
+    if (error) throw new Error(error.message);
+    authUser = data.user;
+  }
+  if (!active && authUser?.id) {
+    await supabaseAdmin.auth.admin.updateUserById(authUser.id, { ban_duration: '876000h' });
+  }
+  return authUser;
+}
+
+async function syncSeedUser({ name, email, password, roleId }) {
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  if (!normalizedEmail || !password) return;
+
+  let authUserId = null;
+  if (supabaseAdmin) {
+    const authUser = await ensureSupabaseAuthAccount({
+      email: normalizedEmail,
+      password,
+      name,
+      roleId,
+      active: true
+    });
+    authUserId = authUser?.id || null;
+  }
+
+  const { rows: existing } = await query(
+    'SELECT id, auth_user_id FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+    [normalizedEmail]
+  );
+  if (!existing.length) {
+    await query(
+      `INSERT INTO public.users (auth_user_id, name, email, password, role_id, active)
+       VALUES ($1, $2, $3, '', $4, TRUE)
+       ON CONFLICT (email) DO NOTHING`,
+      [authUserId, name, normalizedEmail, roleId]
+    );
+  } else if (authUserId && !existing[0].auth_user_id) {
+    await query('UPDATE public.users SET auth_user_id = $1 WHERE id = $2', [
+      authUserId,
+      existing[0].id
+    ]);
   }
 }
 
@@ -159,623 +247,60 @@ async function initDatabase() {
     [7, 'Editor']
   ];
   for (const [id, name] of roles) {
-    await pool.query('INSERT IGNORE INTO roles (id, name) VALUES (?, ?)', [id, name]);
+    await query('INSERT INTO public.roles (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING', [
+      id,
+      name
+    ]);
   }
 
   const adminEmail = process.env.ADMIN_EMAIL || 'admin@salmanelectronics.pk';
   const adminPassword = process.env.ADMIN_PASSWORD || 'Admin@12345';
-  const [[{ count: userCount }]] = await pool.query('SELECT COUNT(*) AS count FROM users');
-  if (!userCount) {
-    await pool.query(
-      'INSERT INTO users (name, email, password, role_id) VALUES (?, ?, ?, ?)',
-      ['Super Admin', adminEmail, bcrypt.hashSync(adminPassword, 12), 1]
-    );
+  const { rows: adminRow } = await query(
+    'SELECT id, auth_user_id FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+    [adminEmail]
+  );
+  if (!adminRow.length || !adminRow[0].auth_user_id) {
+    try {
+      await syncSeedUser({
+        name: 'Super Admin',
+        email: adminEmail,
+        password: adminPassword,
+        roleId: 1
+      });
+    } catch (syncErr) {
+      console.warn('Admin Supabase Auth sync skipped:', syncErr.message);
+    }
   }
+
   const editorEmail = process.env.EDITOR_EMAIL || 'editor@salmanelectronics.pk';
   const editorPassword = process.env.EDITOR_PASSWORD || 'Editor@12345';
-  const [[{ count: editorCount }]] = await pool.query('SELECT COUNT(*) AS count FROM users WHERE role_id = 7');
-  if (!editorCount) {
-    await pool.query(
-      'INSERT IGNORE INTO users (name, email, password, role_id) VALUES (?, ?, ?, ?)',
-      ['Editor User', editorEmail, bcrypt.hashSync(editorPassword, 12), 7]
-    );
-  }
-
-  const [[{ count: categoryCount }]] = await pool.query('SELECT COUNT(*) AS count FROM categories');
-  if (!categoryCount) {
-    const seedCategories = [
-      ['Solar Panels', 'High-efficiency monocrystalline & bifacial modules', 'sun', 1],
-      ['Solar Inverters', 'On-grid, off-grid and hybrid inverter systems', 'zap', 2],
-      ['Lithium Batteries', 'Long-life LiFePO4 energy storage solutions', 'battery', 3],
-      ['Solar Accessories', 'DC cables, breakers, MC4 connectors and mounts', 'grid', 4],
-      ['Electrical Equipment', 'Distribution panels, protection and switchgear', 'shield', 5],
-      ['Electronic Products', 'Home appliances, smart meters and electronics', 'package', 6]
-    ];
-
-    const categoryIds = {};
-    for (const [name, description, icon, sortOrder] of seedCategories) {
-      const slug = toSlug(name);
-      const [res] = await pool.query(
-        'INSERT INTO categories (name, slug, description, icon, sort_order) VALUES (?, ?, ?, ?, ?)',
-        [name, slug, description, icon, sortOrder]
-      );
-      categoryIds[name] = res.insertId;
-    }
-
-    const seedProducts = [
-      [
-        'Longi 550W Mono Solar Panel',
-        'longi-550w-mono-solar-panel',
-        categoryIds['Solar Panels'],
-        'Longi',
-        'LR5-550M',
-        'SOL-LNG-550',
-        'High-efficiency monocrystalline module',
-        'Premium 550W solar module built for high yield and durable long-term performance.',
-        'Type: Monocrystalline\nPower: 550W\nEfficiency: 21.1%\nWarranty: 12 years product',
-        42000,
-        48500,
-        46900,
-        18,
-        5,
-        '12-year product / 25-year performance',
-        JSON.stringify(['https://images.unsplash.com/photo-1508514177221-188b1cf16e9d?auto=format&fit=crop&w=900&q=85']),
-        JSON.stringify([]),
-        1,
-        1
-      ],
-      [
-        'Growatt 6kW Hybrid Inverter',
-        'growatt-6kw-hybrid-inverter',
-        categoryIds['Solar Inverters'],
-        'Growatt',
-        'SPH 6000',
-        'INV-GRW-6000',
-        'Smart hybrid inverter for solar and battery systems',
-        'Reliable six-kilowatt hybrid inverter with intelligent battery management and Wi-Fi monitoring.',
-        'Capacity: 6kW\nSystem: Hybrid\nVoltage: 48V\nWarranty: 5 years',
-        215000,
-        255000,
-        248000,
-        9,
-        3,
-        '5 years',
-        JSON.stringify(['https://images.unsplash.com/photo-1624397640148-949b1732bb0a?auto=format&fit=crop&w=900&q=85']),
-        JSON.stringify([]),
-        1,
-        1
-      ],
-      [
-        'Pytes 10kWh Lithium Battery',
-        'pytes-10kwh-lithium-battery',
-        categoryIds['Lithium Batteries'],
-        'Pytes',
-        'V5',
-        'BAT-PYT-10',
-        'Long-life LiFePO4 energy storage',
-        'Safe, modular lithium battery with strong depth-of-discharge and long cycle life.',
-        'Capacity: 10kWh\nChemistry: LiFePO4\nVoltage: 51.2V\nCycles: 6000+',
-        780000,
-        895000,
-        865000,
-        6,
-        2,
-        '5 years',
-        JSON.stringify(['https://images.unsplash.com/photo-1593941707882-a5bba14938c7?auto=format&fit=crop&w=900&q=85']),
-        JSON.stringify([]),
-        1,
-        1
-      ],
-      [
-        'Solar DC Cable 6mm',
-        'solar-dc-cable-6mm',
-        categoryIds['Solar Accessories'],
-        'Generic',
-        'DC-6',
-        'ACC-CBL-6',
-        'Weather-resistant photovoltaic cable',
-        'UV-resistant twin DC cable for dependable solar connections.',
-        'Cross section: 6mm²\nType: Twin DC\nLength: 100m\nRating: 1500V',
-        9500,
-        12500,
-        11900,
-        42,
-        10,
-        '1 year',
-        JSON.stringify(['https://images.unsplash.com/photo-1473341304170-971dccb5ac1e?auto=format&fit=crop&w=900&q=85']),
-        JSON.stringify([]),
-        0,
-        0
-      ]
-    ];
-
-    for (const row of seedProducts) {
-      await pool.query(
-        `INSERT INTO products (
-          name, slug, category_id, brand, model, sku, short_description, description, specifications,
-          purchase_price, selling_price, discount_price, stock, min_stock, warranty, images, videos, featured, best_selling
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        row
-      );
-    }
-  }
-
-  // Ensure main categories have default pictures if empty
-  const defaultMainCategoryImages = {
-    'solar-panels': 'https://images.unsplash.com/photo-1508514177221-188b1cf16e9d?auto=format&fit=crop&w=700&q=85',
-    'solar-inverters': 'https://images.unsplash.com/photo-1624397640148-949b1732bb0a?auto=format&fit=crop&w=700&q=85',
-    'lithium-batteries': 'https://images.unsplash.com/photo-1593941707882-a5bba14938c7?auto=format&fit=crop&w=700&q=85',
-    'solar-accessories': 'https://images.unsplash.com/photo-1473341304170-971dccb5ac1e?auto=format&fit=crop&w=700&q=85',
-    'electrical-equipment': 'https://images.unsplash.com/photo-1621905251189-08b45d6a269e?auto=format&fit=crop&w=700&q=85',
-    'electronic-products': 'https://images.unsplash.com/photo-1550009158-9ebf69173e03?auto=format&fit=crop&w=700&q=85'
-  };
-  for (const [slug, imgUrl] of Object.entries(defaultMainCategoryImages)) {
-    await pool.query(
-      "UPDATE categories SET image_url = ? WHERE slug = ? AND (image_url IS NULL OR image_url = '')",
-      [imgUrl, slug]
-    );
-  }
-
-  // Ensure Electronic Devices parent category & electronic subcategories with pictures exist
-  let [[electronicParent]] = await pool.query(
-    "SELECT id FROM categories WHERE slug IN ('electronic-products', 'electronic-devices') LIMIT 1"
+  const { rows: editorCountRows } = await query(
+    'SELECT COUNT(*)::int AS count FROM public.users WHERE role_id = 7'
   );
-  if (!electronicParent) {
-    const [r] = await pool.query(
-      'INSERT INTO categories (name, slug, description, icon, image_url, sort_order) VALUES (?, ?, ?, ?, ?, ?)',
-      [
-        'Electronic Products',
-        'electronic-products',
-        'Bulbs, chargers, cables, fans & everyday electronic devices',
-        'package',
-        defaultMainCategoryImages['electronic-products'],
-        6
-      ]
-    );
-    electronicParent = { id: r.insertId };
-  }
-
-  const electronicSubSeeds = [
-    {
-      name: 'Bulbs & LED Lights',
-      slug: 'bulbs-led-lights',
-      description: 'AC/DC solar LED bulbs, floodlights & tube lights',
-      icon: 'lightbulb',
-      image_url: 'https://images.unsplash.com/photo-1558089687-f282ffcbc126?auto=format&fit=crop&w=700&q=85',
-      sort_order: 11,
-      product: {
-        name: '12W AC/DC Solar LED Bulb',
-        slug: '12w-ac-dc-solar-led-bulb',
-        brand: 'Philips / SolarLite',
-        model: 'SL-12W-ACDC',
-        sku: 'ELC-BLB-12W',
-        short_description: 'Bright 12W rechargeable & DC-compatible LED bulb',
-        description: 'Energy-saving 12W AC/DC LED bulb ideal for solar home systems and backup lighting.',
-        specifications: 'Power: 12W\nVoltage: 12V DC / 220V AC\nColor: Cool Daylight 6500K\nWarranty: 1 year',
-        purchase_price: 420,
-        selling_price: 650,
-        discount_price: 580,
-        stock: 60,
-        min_stock: 15,
-        warranty: '1 year'
-      }
-    },
-    {
-      name: 'Chargers & Adapters',
-      slug: 'chargers-adapters',
-      description: 'Battery chargers, fast USB adapters & DC power supplies',
-      icon: 'plug',
-      image_url: 'https://images.unsplash.com/photo-1583863788434-e58a36330cf0?auto=format&fit=crop&w=700&q=85',
-      sort_order: 12,
-      product: {
-        name: 'Smart 12V/24V 20A Battery Charger',
-        slug: 'smart-12v-24v-20a-battery-charger',
-        brand: 'Suoer',
-        model: 'SON-20A',
-        sku: 'ELC-CHG-20A',
-        short_description: 'Automatic multi-stage smart charger for lithium & lead-acid batteries',
-        description: 'Fast automatic 12V/24V battery charger with LCD display, reverse polarity & overcharge protection.',
-        specifications: 'Output: 12V / 24V Auto\nCurrent: 20A\nDisplay: Digital LCD\nProtection: Short-circuit & Reverse',
-        purchase_price: 4800,
-        selling_price: 6500,
-        discount_price: 6100,
-        stock: 22,
-        min_stock: 5,
-        warranty: '1 year'
-      }
-    },
-    {
-      name: 'Cables & Wires',
-      slug: 'cables-wires',
-      description: 'Pure copper AC/DC power cables, extension wires & leads',
-      icon: 'plug',
-      image_url: 'https://images.unsplash.com/photo-1601524909162-ae8725290836?auto=format&fit=crop&w=700&q=85',
-      sort_order: 13,
-      product: {
-        name: 'Heavy Duty 3-Core Copper Power Cable',
-        slug: 'heavy-duty-3-core-copper-power-cable',
-        brand: 'Pakistan Cables',
-        model: 'PC-3C-4MM',
-        sku: 'ELC-CBL-3C4',
-        short_description: '100% pure copper flexible power & inverter wiring cable',
-        description: 'Flame-retardant pure copper 3-core cable suitable for inverters, AC units and electronics.',
-        specifications: 'Conductor: 99.9% Pure Copper\nSize: 4mm 3-Core\nRoll Length: 90m\nInsulation: Double PVC',
-        purchase_price: 14500,
-        selling_price: 17500,
-        discount_price: 16800,
-        stock: 25,
-        min_stock: 5,
-        warranty: '1 year'
-      }
-    },
-    {
-      name: 'Solar & DC Fans',
-      slug: 'solar-dc-fans',
-      description: '12V DC brushless ceiling, pedestal & table fans',
-      icon: 'fan',
-      image_url: 'https://images.unsplash.com/photo-1618941716939-553df3c6c278?auto=format&fit=crop&w=700&q=85',
-      sort_order: 14,
-      product: {
-        name: 'AC/DC Inverter Ceiling Fan 56"',
-        slug: 'ac-dc-inverter-ceiling-fan-56',
-        brand: 'Royal / Pak Fan',
-        model: 'ACDC-56',
-        sku: 'ELC-FAN-56',
-        short_description: 'Low-wattage 30W BLDC solar ceiling fan with remote',
-        description: 'High-airflow 56-inch AC/DC BLDC ceiling fan that saves up to 65% electricity and runs on solar/UPS.',
-        specifications: 'Power: 30W BLDC\nSweep: 56 inch\nInput: 12V DC / 220V AC\nControl: Remote Included',
-        purchase_price: 8200,
-        selling_price: 10500,
-        discount_price: 9900,
-        stock: 16,
-        min_stock: 4,
-        warranty: '2 years motor'
-      }
-    },
-    {
-      name: 'Switches & Breakers',
-      slug: 'switches-breakers',
-      description: 'MCB breakers, Wi-Fi smart switches & surge protectors',
-      icon: 'shield',
-      image_url: 'https://images.unsplash.com/photo-1558346490-a72e53ae2d4f?auto=format&fit=crop&w=700&q=85',
-      sort_order: 15,
-      product: {
-        name: 'Smart Voltage Protector & Wi-Fi Breaker',
-        slug: 'smart-voltage-protector-wifi-breaker',
-        brand: 'Tomzn',
-        model: 'TOVPD-63A',
-        sku: 'ELC-SWT-63A',
-        short_description: 'Digital over/under voltage protection with Wi-Fi app control',
-        description: 'DIN-rail 63A voltage & current protector with real-time kWh meter and mobile app switch.',
-        specifications: 'Rating: 63A 220V\nProtection: Over/Under Voltage & Current\nControl: Smart App + Manual\nMount: DIN Rail',
-        purchase_price: 2900,
-        selling_price: 4200,
-        discount_price: 3900,
-        stock: 30,
-        min_stock: 8,
-        warranty: '1 year'
-      }
-    },
-    {
-      name: 'Extension Boards & Plugs',
-      slug: 'extension-boards-plugs',
-      description: 'Surge-protected power strips, multi-sockets & travel plugs',
-      icon: 'plug',
-      image_url: 'https://images.unsplash.com/photo-1544724569-5f546fd6f2b5?auto=format&fit=crop&w=700&q=85',
-      sort_order: 16,
-      product: {
-        name: 'Heavy Duty 6-Way Surge Power Strip + USB',
-        slug: 'heavy-duty-6-way-surge-power-strip-usb',
-        brand: 'LDNIO',
-        model: 'SC-3604',
-        sku: 'ELC-EXT-6W',
-        short_description: 'Fireproof surge-protected extension board with fast USB ports',
-        description: 'Universal 6-socket heavy-duty power strip with master switch, overload fuse and 4 USB ports.',
-        specifications: 'Sockets: 6 Universal + 4 USB\nCable: 2m Heavy Copper\nMax Load: 2500W\nSafety: Overload Breaker',
-        purchase_price: 1950,
-        selling_price: 2850,
-        discount_price: 2600,
-        stock: 35,
-        min_stock: 10,
-        warranty: '6 months'
-      }
-    },
-    {
-      name: 'Meters & Voltage Testers',
-      slug: 'meters-voltage-testers',
-      description: 'Digital clamp meters, multimeters & solar watt meters',
-      icon: 'cpu',
-      image_url: 'https://images.unsplash.com/photo-1581092160607-ee22621dd758?auto=format&fit=crop&w=700&q=85',
-      sort_order: 17,
-      product: {
-        name: 'Digital AC/DC Clamp Multimeter 600A',
-        slug: 'digital-ac-dc-clamp-multimeter-600a',
-        brand: 'UNI-T',
-        model: 'UT204+',
-        sku: 'ELC-MTR-204',
-        short_description: 'True-RMS AC/DC clamp meter for solar & electronic testing',
-        description: 'Accurate digital clamp multimeter for measuring DC solar array current, AC voltage, continuity and capacitance.',
-        specifications: 'Current: 600A AC/DC\nVoltage: 600V AC/DC\nFeature: True RMS + NCV\nDisplay: Backlit LCD',
-        purchase_price: 7800,
-        selling_price: 9800,
-        discount_price: 9400,
-        stock: 14,
-        min_stock: 3,
-        warranty: '1 year'
-      }
-    }
-  ];
-
-  for (const sub of electronicSubSeeds) {
-    let [[existingCat]] = await pool.query('SELECT id FROM categories WHERE slug = ? LIMIT 1', [
-      sub.slug
-    ]);
-    if (!existingCat) {
-      const [catRes] = await pool.query(
-        'INSERT INTO categories (parent_id, name, slug, description, icon, image_url, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [
-          electronicParent.id,
-          sub.name,
-          sub.slug,
-          sub.description,
-          sub.icon,
-          sub.image_url,
-          sub.sort_order
-        ]
-      );
-      existingCat = { id: catRes.insertId };
-    }
-    const p = sub.product;
-    const [[existingProd]] = await pool.query('SELECT id FROM products WHERE slug = ? LIMIT 1', [
-      p.slug
-    ]);
-    if (!existingProd) {
-      await pool.query(
-        `INSERT INTO products (
-          name, slug, category_id, brand, model, sku, short_description, description, specifications,
-          purchase_price, selling_price, discount_price, stock, min_stock, warranty, images, videos, featured, best_selling
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          p.name,
-          p.slug,
-          existingCat.id,
-          p.brand,
-          p.model,
-          p.sku,
-          p.short_description,
-          p.description,
-          p.specifications,
-          p.purchase_price,
-          p.selling_price,
-          p.discount_price,
-          p.stock,
-          p.min_stock,
-          p.warranty,
-          JSON.stringify([sub.image_url]),
-          JSON.stringify([]),
-          0,
-          1
-        ]
-      );
+  if (!editorCountRows[0]?.count) {
+    try {
+      await syncSeedUser({
+        name: 'Editor User',
+        email: editorEmail,
+        password: editorPassword,
+        roleId: 7
+      });
+    } catch (syncErr) {
+      console.warn('Editor Supabase Auth sync skipped:', syncErr.message);
     }
   }
 
-  const defaults = {
-    company_name: 'Salman Solar & Electronics',
-    tagline: 'Solar & Electronics',
-    logo_url: '',
-    public_url: '',
-    whatsapp: '+923052617230',
-    phone: '03052617230',
-    email: 'sales@salmanelectronics.pk',
-    address: 'Main Market, Pakistan',
-    currency: 'PKR',
-    tax: '0',
-    delivery: '500'
-  };
-  for (const [key, value] of Object.entries(defaults)) {
-    await pool.query('INSERT IGNORE INTO settings (`key`, `value`) VALUES (?, ?)', [key, value]);
-  }
-  await pool.query(
-    "UPDATE settings SET `value` = '03052617230' WHERE `key` = 'phone' AND `value` IN ('', '+92 300 1234567', '+923001234567')"
-  );
-  await pool.query(
-    "UPDATE settings SET `value` = '+923052617230' WHERE `key` = 'whatsapp' AND `value` IN ('', '+923001234567', '+92 300 1234567')"
-  );
-
-  const [[{ count: galleryCount }]] = await pool.query('SELECT COUNT(*) AS count FROM installation_gallery');
-  if (!galleryCount) {
-    const gallerySeeds = [
-      [
-        '8 Solar Panels',
-        '8 Solar Panels Home System (4.4 kW)',
-        '8 Panels · 4.4 kW',
-        'Residential Rooftop',
-        'Ideal for small-to-medium homes: runs fans, lights, LED TV, fridge and 1 inverter AC comfortably.',
-        'https://images.unsplash.com/photo-1509391366360-2e959784a276?auto=format&fit=crop&w=1000&q=85',
-        1
-      ],
-      [
-        '8 Solar Panels',
-        '8-Panel Elevated Frame Solar Setup',
-        '8 × 550W Mono',
-        'Home Terrace',
-        'Galvanized elevated steel structure with neat DC conduit wiring and surge protection.',
-        'https://images.unsplash.com/photo-1559302504-64aae6ca6b6d?auto=format&fit=crop&w=1000&q=85',
-        2
-      ],
-      [
-        '12 Solar Panels',
-        '12 Solar Panels Hybrid Setup (6.6 kW)',
-        '12 Panels · 6.6 kW',
-        'Family Residence',
-        'Popular 6kW–8kW home package supporting 2 inverter ACs, water pump and full home backup.',
-        'https://images.unsplash.com/photo-1508514177221-188b1cf16e9d?auto=format&fit=crop&w=1000&q=85',
-        3
-      ],
-      [
-        '12 Solar Panels',
-        '12-Panel Bifacial Roof Array',
-        '12 × 585W Bifacial',
-        'Modern Villa',
-        'High-yield bifacial modules mounted on wind-tested L2 galvanized stands.',
-        'https://images.unsplash.com/photo-1613665813446-82a78c468a1d?auto=format&fit=crop&w=1000&q=85',
-        4
-      ],
-      [
-        '16 Solar Panels',
-        '16 Solar Panels Complete Villa System (8.8 kW)',
-        '16 Panels · 8.8 kW',
-        'Large Home / Office',
-        'Heavy-duty 8–10kW solar array designed for multiple ACs, net metering and lithium backup.',
-        'https://images.unsplash.com/photo-1497440001374-f26997328c1b?auto=format&fit=crop&w=1000&q=85',
-        5
-      ],
-      [
-        '16 Solar Panels',
-        '16-Panel Dual-String Commercial Roof',
-        '16 × 550W N-Type',
-        'Office & Plaza',
-        'Balanced dual-MPPT string layout for maximum daytime generation and zero shading loss.',
-        'https://images.unsplash.com/photo-1595437193398-f24279553f4f?auto=format&fit=crop&w=1000&q=85',
-        6
-      ],
-      [
-        'Big Plant',
-        'Industrial & Factory Solar Plant (50 kW+)',
-        '50 kW – 200 kW+',
-        'Industrial Estate',
-        'Turnkey commercial & factory solar power plants with three-phase on-grid inverters and earthing.',
-        'https://images.unsplash.com/photo-1497435334941-8c899ee9e8e9?auto=format&fit=crop&w=1000&q=85',
-        7
-      ],
-      [
-        'Big Plant',
-        'Agricultural & Commercial Ground-Mount Plant',
-        '30 kW – 100 kW',
-        'Farm / Warehouse',
-        'Large-scale ground & warehouse roof structures engineered for continuous daytime load.',
-        'https://images.unsplash.com/photo-1466611653911-95081537e5b7?auto=format&fit=crop&w=1000&q=85',
-        8
-      ],
-      [
-        'Inverter Installation',
-        'Hybrid Inverter & Lithium Battery Wall Setup',
-        '6 kW – 12 kW Hybrid',
-        'Indoor Control Room',
-        'Clean wall-mounted hybrid inverter installation with DC/AC distribution box, SPD and breakers.',
-        'https://images.unsplash.com/photo-1624397640148-949b1732bb0a?auto=format&fit=crop&w=1000&q=85',
-        9
-      ],
-      [
-        'Inverter Installation',
-        'Smart Inverter & LiFePO4 Rack Integration',
-        '51.2V Lithium Bank',
-        'Backup Power Room',
-        'Professionally dressed DC busbars, battery BMS communication cable and changeover protection.',
-        'https://images.unsplash.com/photo-1593941707882-a5bba14938c7?auto=format&fit=crop&w=1000&q=85',
-        10
-      ]
-    ];
-
-    for (const row of gallerySeeds) {
-      await pool.query(
-        'INSERT INTO installation_gallery (category, title, capacity, location, description, image_url, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        row
-      );
-    }
-  }
-
-  const [[{ count: projCatCount }]] = await pool.query('SELECT COUNT(*) AS count FROM project_categories');
-  if (!projCatCount) {
-    const seedProjCats = [
-      ['Home Solar Projects', 'Residential rooftop solar & backup systems', 1],
-      ['Commercial & Office Projects', 'Offices, plazas, clinics and retail stores', 2],
-      ['Industrial & Big Plants', 'High-capacity factory & agricultural solar plants', 3],
-      ['Inverter & Battery Systems', 'Hybrid inverters and lithium battery banks', 4]
-    ];
-    const projCatIds = {};
-    for (const [name, description, sortOrder] of seedProjCats) {
-      const slug = toSlug(name);
-      const [r] = await pool.query(
-        'INSERT INTO project_categories (name, slug, description, sort_order) VALUES (?, ?, ?, ?)',
-        [name, slug, description, sortOrder]
-      );
-      projCatIds[name] = r.insertId;
-    }
-
-    const seedCompletedProjects = [
-      [
-        projCatIds['Home Solar Projects'],
-        '10 kW Hybrid Home Solar System',
-        'Model Town',
-        '10 kW · 16 Panels',
-        '2026-03',
-        'Complete 16-panel monocrystalline rooftop installation with elevated galvanized structure and smart net-metering inverter.',
-        JSON.stringify([
-          'https://images.unsplash.com/photo-1508514177221-188b1cf16e9d?auto=format&fit=crop&w=1000&q=85',
-          'https://images.unsplash.com/photo-1509391366360-2e959784a276?auto=format&fit=crop&w=1000&q=85'
-        ]),
-        JSON.stringify([]),
-        1,
-        1
-      ],
-      [
-        projCatIds['Commercial & Office Projects'],
-        '25 kW Plaza & Office On-Grid Array',
-        'Main Commercial Market',
-        '25 kW On-Grid',
-        '2026-02',
-        'Commercial rooftop solar project powering daytime HVAC and office loads with balanced dual-MPPT string protection.',
-        JSON.stringify([
-          'https://images.unsplash.com/photo-1497435334941-8c899ee9e8e9?auto=format&fit=crop&w=1000&q=85'
-        ]),
-        JSON.stringify([]),
-        1,
-        1
-      ],
-      [
-        projCatIds['Industrial & Big Plants'],
-        '80 kW Factory Solar Power Plant',
-        'Industrial Estate',
-        '80 kW Three-Phase',
-        '2026-01',
-        'Large-scale industrial solar plant delivering major daytime electricity savings with full AC/DC surge protection and earthing.',
-        JSON.stringify([
-          'https://images.unsplash.com/photo-1466611653911-95081537e5b7?auto=format&fit=crop&w=1000&q=85'
-        ]),
-        JSON.stringify([]),
-        1,
-        1
-      ],
-      [
-        projCatIds['Inverter & Battery Systems'],
-        '8 kW Hybrid Inverter & 10 kWh Lithium Bank',
-        'Residential Villa',
-        '8 kW + 10 kWh LiFePO4',
-        '2026-04',
-        'Neat indoor control wall with Growatt hybrid inverter, DC/AC breaker box, and Pytes 10kWh lithium storage.',
-        JSON.stringify([
-          'https://images.unsplash.com/photo-1624397640148-949b1732bb0a?auto=format&fit=crop&w=1000&q=85',
-          'https://images.unsplash.com/photo-1593941707882-a5bba14938c7?auto=format&fit=crop&w=1000&q=85'
-        ]),
-        JSON.stringify([]),
-        0,
-        1
-      ]
-    ];
-
-    for (const row of seedCompletedProjects) {
-      await pool.query(
-        `INSERT INTO completed_projects
-         (category_id, title, location, capacity, completion_date, description, images, videos, featured, published)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        row
-      );
+  // Ensure default seed data exists if categories table is empty
+  const { rows: catCountRows } = await query('SELECT COUNT(*)::int AS count FROM public.categories');
+  if (!catCountRows[0]?.count) {
+    const seedPath = path.resolve('supabase/migrations/004_seed_defaults.sql');
+    if (fs.existsSync(seedPath)) {
+      await pool.query(fs.readFileSync(seedPath, 'utf8'));
     }
   }
 }
 
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(
   helmet({
@@ -783,7 +308,18 @@ app.use(
     contentSecurityPolicy: false
   })
 );
-app.use(cors({ origin: true, credentials: true }));
+
+const allowedOrigins = String(process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin: allowedOrigins.length ? allowedOrigins : true,
+    credentials: true
+  })
+);
 app.use(express.json({ limit: '5mb' }));
 app.use('/uploads', express.static('server/uploads', { dotfiles: 'deny', fallthrough: false }));
 app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false }));
@@ -798,7 +334,8 @@ const loginLimiter = rateLimit({
 
 fs.mkdirSync('server/uploads', { recursive: true });
 fs.mkdirSync('server/backups', { recursive: true });
-const storage = multer.diskStorage({
+
+const diskStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, 'server/uploads'),
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
@@ -835,25 +372,85 @@ const allowedExtensions = new Set([
 ]);
 
 const upload = multer({
-  storage,
+  storage: storageBucket && supabaseAdmin ? multer.memoryStorage() : diskStorage,
   limits: { fileSize: 50 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
     if (allowedMimeTypes.has(file.mimetype) && allowedExtensions.has(ext)) {
       return cb(null, true);
     }
-    cb(new Error('Unsupported file type. Upload JPG, PNG, WebP, GIF images or MP4, WebM, MOV short videos.'));
+    cb(
+      new Error(
+        'Unsupported file type. Upload JPG, PNG, WebP, GIF images or MP4, WebM, MOV short videos.'
+      )
+    );
   }
 });
 
-function auth(req, res, next) {
-  const token = req.headers.authorization?.replace('Bearer ', '');
+async function auth(req, res, next) {
+  const token = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
   if (!token) return res.status(401).json({ message: 'Authentication required' });
+
   try {
-    req.user = jwt.verify(token, jwtSecret);
+    assertSupabaseAuthConfigured();
+    const { data, error } = await supabaseAdmin.auth.getUser(token);
+    if (error || !data?.user) {
+      return res.status(401).json({ message: 'Invalid or expired session' });
+    }
+
+    const authUser = data.user;
+    let { rows } = await query(
+      `SELECT u.id, u.auth_user_id, u.name, u.email, u.role_id, u.active, u.created_at, r.name AS role
+       FROM public.users u
+       LEFT JOIN public.roles r ON r.id = u.role_id
+       WHERE u.auth_user_id = $1 OR LOWER(u.email) = LOWER($2)
+       LIMIT 1`,
+      [authUser.id, authUser.email || '']
+    );
+
+    let profile = rows[0];
+    if (!profile && authUser.email) {
+      const email = authUser.email.trim().toLowerCase();
+      const displayName =
+        String(authUser.user_metadata?.name || '').trim() ||
+        email.split('@')[0] ||
+        'Super Admin';
+      const metaRole = Number(authUser.user_metadata?.role_id || 1);
+      const roleId = [1, 2, 3, 4, 5, 6, 7].includes(metaRole) ? metaRole : 1;
+      await query(
+        `INSERT INTO public.users (auth_user_id, name, email, password, role_id, active)
+         VALUES ($1, $2, $3, '', $4, TRUE)
+         ON CONFLICT (email) DO UPDATE SET auth_user_id = EXCLUDED.auth_user_id`,
+        [authUser.id, displayName, email, roleId]
+      );
+      const refetched = await query(
+        `SELECT u.id, u.auth_user_id, u.name, u.email, u.role_id, u.active, u.created_at, r.name AS role
+         FROM public.users u
+         LEFT JOIN public.roles r ON r.id = u.role_id
+         WHERE u.auth_user_id = $1
+         LIMIT 1`,
+        [authUser.id]
+      );
+      profile = refetched.rows[0];
+    }
+
+    if (!profile || !profile.active) {
+      return res.status(401).json({ message: 'Account not found or inactive' });
+    }
+
+    if (!profile.auth_user_id) {
+      await query('UPDATE public.users SET auth_user_id = $1 WHERE id = $2', [
+        authUser.id,
+        profile.id
+      ]);
+      profile.auth_user_id = authUser.id;
+    }
+
+    req.user = formatUser(profile);
+    req.accessToken = token;
     next();
-  } catch {
-    res.status(401).json({ message: 'Invalid or expired session' });
+  } catch (err) {
+    res.status(401).json({ message: err.message || 'Invalid or expired session' });
   }
 }
 
@@ -864,10 +461,78 @@ function requireAdmin(req, res, next) {
   next();
 }
 
+function requireStaff(req, res, next) {
+  if (!req.user?.role || !ALLOWED_STAFF_ROLES.has(req.user.role)) {
+    return res.status(403).json({ message: 'Authorized admin or staff access required' });
+  }
+  next();
+}
+
+function extractBucketObjectPath(url) {
+  if (!url || !storageBucket) return null;
+  const marker = `/storage/v1/object/public/${storageBucket}/`;
+  const idx = String(url).indexOf(marker);
+  if (idx === -1) return null;
+  const rawPath = String(url).slice(idx + marker.length).split('?')[0];
+  try {
+    return decodeURIComponent(rawPath).replace(/^\/+/, '') || null;
+  } catch {
+    return rawPath.replace(/^\/+/, '') || null;
+  }
+}
+
+async function isMediaUrlReferenced(url) {
+  const likePattern = `%${url}%`;
+  const [prodR, catR, projR, galR, setR] = await Promise.all([
+    query(
+      'SELECT 1 FROM public.products WHERE images::text ILIKE $1 OR videos::text ILIKE $1 LIMIT 1',
+      [likePattern]
+    ),
+    query('SELECT 1 FROM public.categories WHERE image_url = $1 LIMIT 1', [url]),
+    query(
+      'SELECT 1 FROM public.completed_projects WHERE images::text ILIKE $1 OR videos::text ILIKE $1 LIMIT 1',
+      [likePattern]
+    ),
+    query('SELECT 1 FROM public.installation_gallery WHERE image_url = $1 LIMIT 1', [url]),
+    query('SELECT 1 FROM public.settings WHERE "value" = $1 LIMIT 1', [url])
+  ]);
+  return Boolean(
+    prodR.rows.length ||
+      catR.rows.length ||
+      projR.rows.length ||
+      galR.rows.length ||
+      setR.rows.length
+  );
+}
+
+async function cleanupUnusedBucketMedia(candidateUrls = []) {
+  if (!storageBucket || !supabaseAdmin) return;
+  const uniqueUrls = [...new Set(candidateUrls.filter(Boolean))];
+  const pathsToRemove = [];
+  for (const url of uniqueUrls) {
+    const objectPath = extractBucketObjectPath(url);
+    if (!objectPath) continue;
+    try {
+      const stillUsed = await isMediaUrlReferenced(url);
+      if (!stillUsed) pathsToRemove.push(objectPath);
+    } catch {
+      // skip cleanup on check error
+    }
+  }
+  if (pathsToRemove.length) {
+    await supabaseAdmin.storage.from(storageBucket).remove(pathsToRemove).catch(() => {});
+  }
+}
+
 app.get('/api/health', async (_req, res) => {
   try {
-    await pool.query('SELECT 1');
-    res.json({ ok: true, database: dbConfig.database });
+    assertDbConfigured();
+    await query('SELECT 1');
+    res.json({
+      ok: true,
+      database: 'supabase-postgresql',
+      auth: Boolean(supabaseAuth && supabaseAdmin)
+    });
   } catch (err) {
     res.status(500).json({ ok: false, message: err.message });
   }
@@ -879,48 +544,153 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
   if (!email || !password) {
     return res.status(400).json({ message: 'Email and password are required' });
   }
+
   try {
-    let rows;
-    try {
-      [rows] = await pool.query(
-        'SELECT u.*, r.name AS role FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE LOWER(u.email) = ? LIMIT 1',
+    assertDbConfigured();
+    assertSupabaseAuthConfigured();
+
+    await ensureSchemaTables();
+
+    let { data: signInData, error: signInError } = await supabaseAuth.auth.signInWithPassword({
+      email,
+      password
+    });
+
+    // Seamless migration fallback if user was restored from a legacy MySQL JSON backup
+    if (signInError || !signInData?.session) {
+      const { rows: legacyRows } = await query(
+        `SELECT u.*, r.name AS role
+         FROM public.users u
+         LEFT JOIN public.roles r ON r.id = u.role_id
+         WHERE LOWER(u.email) = LOWER($1)
+         LIMIT 1`,
         [email]
       );
-    } catch (dbErr) {
-      if (dbErr?.code === 'ER_BAD_DB_ERROR' || dbErr?.code === 'ER_NO_SUCH_TABLE') {
-        await initDatabase();
-        [rows] = await pool.query(
-          'SELECT u.*, r.name AS role FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE LOWER(u.email) = ? LIMIT 1',
-          [email]
-        );
-      } else {
-        throw dbErr;
+      const legacyUser = legacyRows[0];
+      if (
+        legacyUser &&
+        legacyUser.active &&
+        legacyUser.password &&
+        legacyUser.password.startsWith('$2') &&
+        bcrypt.compareSync(password, legacyUser.password)
+      ) {
+        const authUser = await ensureSupabaseAuthAccount({
+          email,
+          password,
+          name: legacyUser.name,
+          roleId: legacyUser.role_id,
+          active: true
+        });
+        if (authUser?.id) {
+          await query('UPDATE public.users SET auth_user_id = $1 WHERE id = $2', [
+            authUser.id,
+            legacyUser.id
+          ]);
+        }
+        const retry = await supabaseAuth.auth.signInWithPassword({ email, password });
+        signInData = retry.data;
+        signInError = retry.error;
       }
     }
-    const user = rows[0];
-    if (!user || !user.active || !bcrypt.compareSync(password, user.password)) {
+
+    if (signInError || !signInData?.session || !signInData?.user) {
+      const msg = String(signInError?.message || '').toLowerCase();
+      if (signInError?.status === 404 || msg.includes('invalid path')) {
+        return res.status(502).json({
+          message: 'Supabase Auth URL misconfiguration. Verify SUPABASE_URL is the project origin.'
+        });
+      }
+      if (msg.includes('email not confirmed')) {
+        return res.status(401).json({
+          message: 'Email is not confirmed in Supabase Authentication.'
+        });
+      }
       return res.status(401).json({ message: 'Invalid email or password' });
     }
-    const token = jwt.sign(
-      { id: user.id, name: user.name, email: user.email, role: user.role },
-      jwtSecret,
-      { expiresIn: '8h' }
+
+    let { rows } = await query(
+      `SELECT u.*, r.name AS role
+       FROM public.users u
+       LEFT JOIN public.roles r ON r.id = u.role_id
+       WHERE u.auth_user_id = $1 OR LOWER(u.email) = LOWER($2)
+       LIMIT 1`,
+      [signInData.user.id, email]
     );
-    res.json({ token, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
+
+    let user = rows[0];
+    if (!user) {
+      const displayName =
+        String(signInData.user.user_metadata?.name || '').trim() ||
+        email.split('@')[0] ||
+        'Super Admin';
+      const metaRole = Number(signInData.user.user_metadata?.role_id || 1);
+      const roleId = [1, 2, 3, 4, 5, 6, 7].includes(metaRole) ? metaRole : 1;
+      await query(
+        `INSERT INTO public.users (auth_user_id, name, email, password, role_id, active)
+         VALUES ($1, $2, $3, '', $4, TRUE)
+         ON CONFLICT (email) DO UPDATE SET auth_user_id = EXCLUDED.auth_user_id`,
+        [signInData.user.id, displayName, email, roleId]
+      );
+      const refetched = await query(
+        `SELECT u.*, r.name AS role
+         FROM public.users u
+         LEFT JOIN public.roles r ON r.id = u.role_id
+         WHERE u.auth_user_id = $1
+         LIMIT 1`,
+        [signInData.user.id]
+      );
+      user = refetched.rows[0];
+    }
+
+    if (!user || !user.active) {
+      return res.status(403).json({ message: 'Account is inactive or not authorized' });
+    }
+
+    if (!user.auth_user_id) {
+      await query('UPDATE public.users SET auth_user_id = $1 WHERE id = $2', [
+        signInData.user.id,
+        user.id
+      ]);
+      user.auth_user_id = signInData.user.id;
+    }
+
+    res.json({
+      token: signInData.session.access_token,
+      refresh_token: signInData.session.refresh_token,
+      user: formatUser(user)
+    });
   } catch (err) {
     res.status(500).json({ message: err.message || 'Login failed' });
   }
 });
 
+app.post('/api/auth/logout', async (req, res) => {
+  const token = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
+  if (token && supabaseAdmin) {
+    try {
+      await supabaseAdmin.auth.admin.signOut(token);
+    } catch {
+      // Best-effort server signout; client also clears local session
+    }
+  }
+  res.json({ ok: true, message: 'Signed out' });
+});
+
 app.get('/api/auth/me', auth, async (req, res) => {
   try {
-    const [rows] = await pool.query(
-      'SELECT u.id, u.name, u.email, u.active, u.role_id, r.name AS role FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = ? LIMIT 1',
+    const { rows } = await query(
+      `SELECT u.id, u.auth_user_id, u.name, u.email, u.active, u.role_id, u.created_at, r.name AS role
+       FROM public.users u
+       LEFT JOIN public.roles r ON r.id = u.role_id
+       WHERE u.id = $1
+       LIMIT 1`,
       [req.user.id]
     );
     const user = rows[0];
-    if (!user || !user.active) return res.status(401).json({ message: 'Account not found or inactive' });
-    res.json(user);
+    if (!user || !user.active) {
+      return res.status(401).json({ message: 'Account not found or inactive' });
+    }
+    res.json(formatUser(user));
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -943,28 +713,75 @@ app.put('/api/auth/profile', auth, async (req, res) => {
   }
 
   try {
-    const [rows] = await pool.query(
-      'SELECT u.*, r.name AS role FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = ? LIMIT 1',
+    assertSupabaseAuthConfigured();
+    const { rows } = await query(
+      `SELECT u.*, r.name AS role
+       FROM public.users u
+       LEFT JOIN public.roles r ON r.id = u.role_id
+       WHERE u.id = $1
+       LIMIT 1`,
       [req.user.id]
     );
     const user = rows[0];
-    if (!user || !user.active) return res.status(404).json({ message: 'User account not found' });
-
-    const [dupRows] = await pool.query('SELECT id FROM users WHERE LOWER(email) = ? AND id <> ? LIMIT 1', [email, user.id]);
-    if (dupRows.length) return res.status(409).json({ message: 'This email is already in use by another account' });
-
-    let nextPasswordHash = user.password;
-    if (newPassword) {
-      if (!currentPassword || !bcrypt.compareSync(currentPassword, user.password)) {
-        return res.status(400).json({ message: 'Current password is incorrect' });
-      }
-      nextPasswordHash = bcrypt.hashSync(newPassword, 12);
+    if (!user || !user.active) {
+      return res.status(404).json({ message: 'User account not found' });
     }
 
-    await pool.query('UPDATE users SET name = ?, email = ?, password = ? WHERE id = ?', [name, email, nextPasswordHash, user.id]);
-    const updatedUser = { id: user.id, name, email, role: user.role };
-    const token = jwt.sign(updatedUser, jwtSecret, { expiresIn: '8h' });
-    res.json({ token, user: updatedUser, message: 'Account updated successfully' });
+    const { rows: dupRows } = await query(
+      'SELECT id FROM public.users WHERE LOWER(email) = LOWER($1) AND id <> $2 LIMIT 1',
+      [email, user.id]
+    );
+    if (dupRows.length) {
+      return res.status(409).json({ message: 'This email is already in use by another account' });
+    }
+
+    if (newPassword) {
+      if (!currentPassword) {
+        return res.status(400).json({ message: 'Current password is incorrect' });
+      }
+      const { error: verifyErr } = await supabaseAuth.auth.signInWithPassword({
+        email: user.email,
+        password: currentPassword
+      });
+      if (verifyErr) {
+        return res.status(400).json({ message: 'Current password is incorrect' });
+      }
+    }
+
+    if (user.auth_user_id) {
+      const updatePayload = {
+        email,
+        email_confirm: true,
+        user_metadata: { name, role_id: user.role_id }
+      };
+      if (newPassword) updatePayload.password = newPassword;
+
+      const { error: authUpdateErr } = await supabaseAdmin.auth.admin.updateUserById(
+        user.auth_user_id,
+        updatePayload
+      );
+      if (authUpdateErr) {
+        return res.status(400).json({ message: authUpdateErr.message });
+      }
+    }
+
+    await query('UPDATE public.users SET name = $1, email = $2 WHERE id = $3', [
+      name,
+      email,
+      user.id
+    ]);
+
+    let nextToken = req.accessToken;
+    if (newPassword) {
+      const { data: reAuth } = await supabaseAuth.auth.signInWithPassword({
+        email,
+        password: newPassword
+      });
+      if (reAuth?.session?.access_token) nextToken = reAuth.session.access_token;
+    }
+
+    const updatedUser = formatUser({ ...user, name, email });
+    res.json({ token: nextToken, user: updatedUser, message: 'Account updated successfully' });
   } catch (err) {
     res.status(500).json({ message: err.message || 'Failed to update profile' });
   }
@@ -972,10 +789,13 @@ app.put('/api/auth/profile', auth, async (req, res) => {
 
 app.get('/api/admin/users', auth, requireAdmin, async (_req, res) => {
   try {
-    const [rows] = await pool.query(
-      'SELECT u.id, u.name, u.email, u.role_id, u.active, u.created_at, r.name AS role FROM users u LEFT JOIN roles r ON r.id = u.role_id ORDER BY u.id ASC'
+    const { rows } = await query(
+      `SELECT u.id, u.auth_user_id, u.name, u.email, u.role_id, u.active, u.created_at, r.name AS role
+       FROM public.users u
+       LEFT JOIN public.roles r ON r.id = u.role_id
+       ORDER BY u.id ASC`
     );
-    res.json(rows);
+    res.json(rows.map(formatUser));
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -1000,20 +820,47 @@ app.post('/api/admin/users', auth, requireAdmin, async (req, res) => {
     return res.status(400).json({ message: 'Invalid role selected' });
   }
 
+  let createdAuthUserId = null;
   try {
-    const [dup] = await pool.query('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1', [email]);
-    if (dup.length) return res.status(409).json({ message: 'An account with this email already exists' });
+    assertSupabaseAuthConfigured();
+    const { rows: dup } = await query(
+      'SELECT id FROM public.users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+      [email]
+    );
+    if (dup.length) {
+      return res.status(409).json({ message: 'An account with this email already exists' });
+    }
 
-    const [result] = await pool.query(
-      'INSERT INTO users (name, email, password, role_id, active) VALUES (?, ?, ?, ?, 1)',
-      [name, email, bcrypt.hashSync(password, 12), roleId]
+    const { data: authData, error: authErr } = await supabaseAdmin.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      user_metadata: { name, role_id: roleId }
+    });
+    if (authErr || !authData?.user) {
+      return res.status(400).json({ message: authErr?.message || 'Could not create auth user' });
+    }
+    createdAuthUserId = authData.user.id;
+
+    const { rows: inserted } = await query(
+      `INSERT INTO public.users (auth_user_id, name, email, password, role_id, active)
+       VALUES ($1, $2, $3, '', $4, TRUE)
+       RETURNING id`,
+      [createdAuthUserId, name, email, roleId]
     );
-    const [rows] = await pool.query(
-      'SELECT u.id, u.name, u.email, u.role_id, u.active, u.created_at, r.name AS role FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = ?',
-      [result.insertId]
+
+    const { rows } = await query(
+      `SELECT u.id, u.auth_user_id, u.name, u.email, u.role_id, u.active, u.created_at, r.name AS role
+       FROM public.users u
+       LEFT JOIN public.roles r ON r.id = u.role_id
+       WHERE u.id = $1`,
+      [inserted[0].id]
     );
-    res.status(201).json(rows[0]);
+    res.status(201).json(formatUser(rows[0]));
   } catch (err) {
+    if (createdAuthUserId && supabaseAdmin) {
+      await supabaseAdmin.auth.admin.deleteUser(createdAuthUserId).catch(() => {});
+    }
     res.status(500).json({ message: err.message });
   }
 });
@@ -1024,37 +871,69 @@ app.put('/api/admin/users/:id', auth, requireAdmin, async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const newPassword = String(req.body?.password || '');
   const roleId = req.body?.role_id !== undefined ? Number(req.body.role_id) : undefined;
-  const active = req.body?.active !== undefined ? (req.body.active ? 1 : 0) : undefined;
+  const activeBool = req.body?.active !== undefined ? Boolean(req.body.active) : undefined;
 
   if (!targetId) return res.status(400).json({ message: 'Invalid user ID' });
   if (!name || !email) return res.status(400).json({ message: 'Username and email are required' });
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: 'Invalid email address' });
-  if (newPassword && newPassword.length < 6) return res.status(400).json({ message: 'Password must be at least 6 characters' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ message: 'Invalid email address' });
+  }
+  if (newPassword && newPassword.length < 6) {
+    return res.status(400).json({ message: 'Password must be at least 6 characters' });
+  }
 
   try {
-    const [existingRows] = await pool.query('SELECT * FROM users WHERE id = ? LIMIT 1', [targetId]);
+    assertSupabaseAuthConfigured();
+    const { rows: existingRows } = await query(
+      'SELECT * FROM public.users WHERE id = $1 LIMIT 1',
+      [targetId]
+    );
     const existing = existingRows[0];
     if (!existing) return res.status(404).json({ message: 'User not found' });
-    if (targetId === req.user.id && active === 0) {
+    if (targetId === req.user.id && activeBool === false) {
       return res.status(400).json({ message: 'You cannot deactivate your own active admin account' });
     }
 
-    const [dup] = await pool.query('SELECT id FROM users WHERE LOWER(email) = ? AND id <> ? LIMIT 1', [email, targetId]);
-    if (dup.length) return res.status(409).json({ message: 'Email already used by another account' });
+    const { rows: dup } = await query(
+      'SELECT id FROM public.users WHERE LOWER(email) = LOWER($1) AND id <> $2 LIMIT 1',
+      [email, targetId]
+    );
+    if (dup.length) {
+      return res.status(409).json({ message: 'Email already used by another account' });
+    }
 
     const nextRoleId = roleId && [1, 7].includes(roleId) ? roleId : existing.role_id;
-    const nextActive = active !== undefined ? active : existing.active;
-    const nextHash = newPassword ? bcrypt.hashSync(newPassword, 12) : existing.password;
+    const nextActive = activeBool !== undefined ? activeBool : Boolean(existing.active);
 
-    await pool.query(
-      'UPDATE users SET name = ?, email = ?, password = ?, role_id = ?, active = ? WHERE id = ?',
-      [name, email, nextHash, nextRoleId, nextActive, targetId]
+    if (existing.auth_user_id) {
+      const updatePayload = {
+        email,
+        email_confirm: true,
+        ban_duration: nextActive ? 'none' : '876000h',
+        user_metadata: { name, role_id: nextRoleId }
+      };
+      if (newPassword) updatePayload.password = newPassword;
+
+      const { error: authErr } = await supabaseAdmin.auth.admin.updateUserById(
+        existing.auth_user_id,
+        updatePayload
+      );
+      if (authErr) return res.status(400).json({ message: authErr.message });
+    }
+
+    await query(
+      'UPDATE public.users SET name = $1, email = $2, role_id = $3, active = $4 WHERE id = $5',
+      [name, email, nextRoleId, nextActive, targetId]
     );
-    const [rows] = await pool.query(
-      'SELECT u.id, u.name, u.email, u.role_id, u.active, u.created_at, r.name AS role FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = ?',
+
+    const { rows } = await query(
+      `SELECT u.id, u.auth_user_id, u.name, u.email, u.role_id, u.active, u.created_at, r.name AS role
+       FROM public.users u
+       LEFT JOIN public.roles r ON r.id = u.role_id
+       WHERE u.id = $1`,
       [targetId]
     );
-    res.json(rows[0]);
+    res.json(formatUser(rows[0]));
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -1063,9 +942,19 @@ app.put('/api/admin/users/:id', auth, requireAdmin, async (req, res) => {
 app.delete('/api/admin/users/:id', auth, requireAdmin, async (req, res) => {
   const targetId = Number(req.params.id);
   if (!targetId) return res.status(400).json({ message: 'Invalid user ID' });
-  if (targetId === req.user.id) return res.status(400).json({ message: 'You cannot delete your own logged-in account' });
+  if (targetId === req.user.id) {
+    return res.status(400).json({ message: 'You cannot delete your own logged-in account' });
+  }
   try {
-    await pool.query('DELETE FROM users WHERE id = ?', [targetId]);
+    const { rows } = await query(
+      'SELECT id, auth_user_id FROM public.users WHERE id = $1 LIMIT 1',
+      [targetId]
+    );
+    const target = rows[0];
+    await query('DELETE FROM public.users WHERE id = $1', [targetId]);
+    if (target?.auth_user_id && supabaseAdmin) {
+      await supabaseAdmin.auth.admin.deleteUser(target.auth_user_id).catch(() => {});
+    }
     res.json({ deleted: true });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1073,8 +962,12 @@ app.delete('/api/admin/users/:id', auth, requireAdmin, async (req, res) => {
 });
 
 app.get('/api/settings', async (_req, res) => {
-  const [rows] = await pool.query('SELECT `key`, `value` FROM settings');
-  res.json(Object.fromEntries(rows.map((r) => [r.key, r.value])));
+  try {
+    const { rows } = await query('SELECT "key", "value" FROM public.settings');
+    res.json(Object.fromEntries(rows.map((r) => [r.key, r.value])));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 const ALLOWED_SETTING_KEYS = new Set([
@@ -1094,54 +987,65 @@ const ALLOWED_SETTING_KEYS = new Set([
 ]);
 
 app.put('/api/settings', auth, requireAdmin, async (req, res) => {
-  const conn = await pool.getConnection();
   try {
-    await conn.beginTransaction();
-    for (const [key, rawValue] of Object.entries(req.body || {})) {
-      if (!ALLOWED_SETTING_KEYS.has(key)) continue;
-      let val = String(rawValue ?? '').trim();
-      if (key === 'logo_url' || key === 'public_url') {
-        val = val ? sanitizeUrl(val) : '';
+    const { rows: prevLogoRows } = await query(
+      `SELECT "value" FROM public.settings WHERE "key" = 'logo_url' LIMIT 1`
+    );
+    const prevLogo = prevLogoRows[0]?.value || '';
+    let nextLogo = prevLogo;
+
+    await withTransaction(async (client) => {
+      for (const [key, rawValue] of Object.entries(req.body || {})) {
+        if (!ALLOWED_SETTING_KEYS.has(key)) continue;
+        let val = String(rawValue ?? '').trim();
+        if (key === 'logo_url' || key === 'public_url') {
+          val = val ? sanitizeUrl(val) : '';
+        }
+        if (key === 'logo_url') nextLogo = val;
+        await client.query(
+          `INSERT INTO public.settings ("key", "value")
+           VALUES ($1, $2)
+           ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value"`,
+          [key, val]
+        );
       }
-      await conn.query(
-        'INSERT INTO settings (`key`, `value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)',
-        [key, val]
-      );
+    });
+    if (prevLogo && prevLogo !== nextLogo) {
+      await cleanupUnusedBucketMedia([prevLogo]);
     }
-    await conn.commit();
     res.json({ message: 'Settings saved' });
   } catch (err) {
-    await conn.rollback();
     res.status(500).json({ message: err.message });
-  } finally {
-    conn.release();
   }
 });
 
 // Public & Admin Categories (supports parent categories, subcategories & category pictures)
 async function queryCategoriesWithCounts(onlyPublished = false) {
-  const [cats] = await pool.query(
+  const { rows: cats } = await query(
     `SELECT c.*, pc.name AS parent_name,
-            COUNT(${onlyPublished ? 'CASE WHEN p.published = 1 THEN 1 END' : 'p.id'}) AS direct_count
-     FROM categories c
-     LEFT JOIN categories pc ON pc.id = c.parent_id
-     LEFT JOIN products p ON p.category_id = c.id
-     GROUP BY c.id
+            COUNT(${onlyPublished ? 'CASE WHEN p.published = TRUE THEN 1 END' : 'p.id'})::int AS direct_count
+     FROM public.categories c
+     LEFT JOIN public.categories pc ON pc.id = c.parent_id
+     LEFT JOIN public.products p ON p.category_id = c.id
+     GROUP BY c.id, pc.name
      ORDER BY c.sort_order ASC, c.name ASC`
   );
-  const directMap = new Map(cats.map((c) => [c.id, Number(c.direct_count || 0)]));
+  const directMap = new Map(cats.map((c) => [Number(c.id), Number(c.direct_count || 0)]));
   const childMap = new Map();
   for (const c of cats) {
     if (c.parent_id) {
-      if (!childMap.has(c.parent_id)) childMap.set(c.parent_id, []);
-      childMap.get(c.parent_id).push(c.id);
+      const pid = Number(c.parent_id);
+      if (!childMap.has(pid)) childMap.set(pid, []);
+      childMap.get(pid).push(Number(c.id));
     }
   }
   return cats.map((c) => {
-    const childIds = childMap.get(c.id) || [];
-    const childSum = childIds.reduce((s, cid) => s + (directMap.get(cid) || 0), 0);
+    const cid = Number(c.id);
+    const childIds = childMap.get(cid) || [];
+    const childSum = childIds.reduce((s, childId) => s + (directMap.get(childId) || 0), 0);
     return {
       ...c,
+      id: cid,
       parent_id: c.parent_id !== null && c.parent_id !== undefined ? Number(c.parent_id) : null,
       direct_count: Number(c.direct_count || 0),
       product_count: Number(c.direct_count || 0) + childSum,
@@ -1151,11 +1055,19 @@ async function queryCategoriesWithCounts(onlyPublished = false) {
 }
 
 app.get('/api/categories', async (_req, res) => {
-  res.json(await queryCategoriesWithCounts(true));
+  try {
+    res.json(await queryCategoriesWithCounts(true));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.get('/api/admin/categories', auth, async (_req, res) => {
-  res.json(await queryCategoriesWithCounts(false));
+  try {
+    res.json(await queryCategoriesWithCounts(false));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.post('/api/admin/categories', auth, async (req, res) => {
@@ -1168,16 +1080,22 @@ app.post('/api/admin/categories', auth, async (req, res) => {
   const sortOrder = Number(req.body?.sort_order || 0);
 
   try {
-    const [dup] = await pool.query('SELECT id FROM categories WHERE LOWER(name) = LOWER(?) LIMIT 1', [name]);
-    if (dup.length) return res.status(409).json({ message: 'A category with this name already exists' });
+    const { rows: dup } = await query(
+      'SELECT id FROM public.categories WHERE LOWER(name) = LOWER($1) LIMIT 1',
+      [name]
+    );
+    if (dup.length) {
+      return res.status(409).json({ message: 'A category with this name already exists' });
+    }
 
     const slug = await ensureUniqueSlug('categories', req.body?.slug || name);
-    const [result] = await pool.query(
-      'INSERT INTO categories (parent_id, name, slug, description, icon, image_url, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    const { rows } = await query(
+      `INSERT INTO public.categories (parent_id, name, slug, description, icon, image_url, sort_order)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING *`,
       [parentId, name, slug, description, icon, imageUrl, sortOrder]
     );
-    const [[created]] = await pool.query('SELECT * FROM categories WHERE id = ?', [result.insertId]);
-    res.status(201).json({ ...created, product_count: 0, message: 'Category created' });
+    res.status(201).json({ ...rows[0], id: Number(rows[0].id), product_count: 0, message: 'Category created' });
   } catch (err) {
     res.status(400).json({ message: err.message });
   }
@@ -1195,20 +1113,31 @@ app.put('/api/admin/categories/:id', auth, async (req, res) => {
   const sortOrder = Number(req.body?.sort_order || 0);
 
   try {
-    const [existing] = await pool.query('SELECT id FROM categories WHERE id = ? LIMIT 1', [id]);
+    const { rows: existing } = await query(
+      'SELECT id, image_url FROM public.categories WHERE id = $1 LIMIT 1',
+      [id]
+    );
     if (!existing.length) return res.status(404).json({ message: 'Category not found' });
+    const prevImageUrl = existing[0].image_url || '';
 
-    const [dup] = await pool.query(
-      'SELECT id FROM categories WHERE LOWER(name) = LOWER(?) AND id <> ? LIMIT 1',
+    const { rows: dup } = await query(
+      'SELECT id FROM public.categories WHERE LOWER(name) = LOWER($1) AND id <> $2 LIMIT 1',
       [name, id]
     );
-    if (dup.length) return res.status(409).json({ message: 'Another category already uses this name' });
+    if (dup.length) {
+      return res.status(409).json({ message: 'Another category already uses this name' });
+    }
 
     const slug = await ensureUniqueSlug('categories', req.body?.slug || name, id);
-    await pool.query(
-      'UPDATE categories SET parent_id = ?, name = ?, slug = ?, description = ?, icon = ?, image_url = ?, sort_order = ? WHERE id = ?',
+    await query(
+      `UPDATE public.categories
+       SET parent_id = $1, name = $2, slug = $3, description = $4, icon = $5, image_url = $6, sort_order = $7
+       WHERE id = $8`,
       [parentId, name, slug, description, icon, imageUrl, sortOrder, id]
     );
+    if (prevImageUrl && prevImageUrl !== imageUrl) {
+      await cleanupUnusedBucketMedia([prevImageUrl]);
+    }
     const all = await queryCategoriesWithCounts(false);
     const updated = all.find((c) => c.id === id) || { id, name, slug };
     res.json({ ...updated, message: 'Category updated' });
@@ -1220,78 +1149,99 @@ app.put('/api/admin/categories/:id', auth, async (req, res) => {
 app.delete('/api/admin/categories/:id', auth, async (req, res) => {
   const id = Number(req.params.id);
   const reassignTo = req.query.reassignTo ? Number(req.query.reassignTo) : null;
-  const conn = await pool.getConnection();
   try {
-    await conn.beginTransaction();
-    if (reassignTo && reassignTo !== id) {
-      await conn.query('UPDATE products SET category_id = ? WHERE category_id = ?', [reassignTo, id]);
+    const { rows: oldRows } = await query(
+      'SELECT image_url FROM public.categories WHERE id = $1 LIMIT 1',
+      [id]
+    );
+    const rowCount = await withTransaction(async (client) => {
+      if (reassignTo && reassignTo !== id) {
+        await client.query('UPDATE public.products SET category_id = $1 WHERE category_id = $2', [
+          reassignTo,
+          id
+        ]);
+      }
+      const result = await client.query('DELETE FROM public.categories WHERE id = $1', [id]);
+      return result.rowCount;
+    });
+    if (!rowCount) return res.status(404).json({ message: 'Category not found' });
+    if (oldRows[0]?.image_url) {
+      await cleanupUnusedBucketMedia([oldRows[0].image_url]);
     }
-    const [result] = await conn.query('DELETE FROM categories WHERE id = ?', [id]);
-    await conn.commit();
-    if (!result.affectedRows) return res.status(404).json({ message: 'Category not found' });
     res.json({ message: 'Category deleted' });
   } catch (err) {
-    await conn.rollback();
     res.status(400).json({ message: err.message });
-  } finally {
-    conn.release();
   }
 });
 
 // Public & Admin Products
 app.get('/api/products', async (req, res) => {
-  let sql = `SELECT p.*, c.name AS category, c.slug AS category_slug, c.parent_id AS category_parent_id
-             FROM products p
-             LEFT JOIN categories c ON c.id = p.category_id
-             WHERE p.published = 1`;
-  const params = [];
+  try {
+    let sql = `SELECT p.*, c.name AS category, c.slug AS category_slug, c.parent_id AS category_parent_id
+               FROM public.products p
+               LEFT JOIN public.categories c ON c.id = p.category_id
+               WHERE p.published = TRUE`;
+    const params = [];
 
-  if (req.query.category && req.query.category !== 'All') {
-    sql += ' AND (c.slug = ? OR c.name = ? OR c.parent_id IN (SELECT id FROM categories WHERE slug = ? OR name = ?))';
-    params.push(req.query.category, req.query.category, req.query.category, req.query.category);
-  }
-  if (req.query.search) {
-    const q = `%${req.query.search}%`;
-    sql += ' AND (p.name LIKE ? OR p.brand LIKE ? OR p.sku LIKE ? OR c.name LIKE ?)';
-    params.push(q, q, q, q);
-  }
-  if (req.query.featured === 'true') {
-    sql += ' AND p.featured = 1';
-  }
-  sql += ' ORDER BY p.created_at DESC, p.id DESC';
+    if (req.query.category && req.query.category !== 'All') {
+      params.push(req.query.category);
+      const pIdx = params.length;
+      sql += ` AND (c.slug = $${pIdx} OR c.name = $${pIdx} OR c.parent_id IN (SELECT id FROM public.categories WHERE slug = $${pIdx} OR name = $${pIdx}))`;
+    }
+    if (req.query.search) {
+      params.push(`%${req.query.search}%`);
+      const sIdx = params.length;
+      sql += ` AND (p.name ILIKE $${sIdx} OR p.brand ILIKE $${sIdx} OR p.sku ILIKE $${sIdx} OR c.name ILIKE $${sIdx})`;
+    }
+    if (req.query.featured === 'true') {
+      sql += ' AND p.featured = TRUE';
+    }
+    sql += ' ORDER BY p.created_at DESC, p.id DESC';
 
-  const [rows] = await pool.query(sql, params);
-  res.json(rows.map(formatProduct));
+    const { rows } = await query(sql, params);
+    res.json(rows.map(formatProduct));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.get('/api/products/:slug', async (req, res) => {
-  const [rows] = await pool.query(
-    `SELECT p.*, c.name AS category, c.slug AS category_slug
-     FROM products p
-     LEFT JOIN categories c ON c.id = p.category_id
-     WHERE p.slug = ? LIMIT 1`,
-    [req.params.slug]
-  );
-  if (!rows.length) return res.status(404).json({ message: 'Product not found' });
-  res.json(formatProduct(rows[0]));
+  try {
+    const { rows } = await query(
+      `SELECT p.*, c.name AS category, c.slug AS category_slug
+       FROM public.products p
+       LEFT JOIN public.categories c ON c.id = p.category_id
+       WHERE p.slug = $1
+       LIMIT 1`,
+      [req.params.slug]
+    );
+    if (!rows.length) return res.status(404).json({ message: 'Product not found' });
+    res.json(formatProduct(rows[0]));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.get('/api/admin/products', auth, async (req, res) => {
-  let sql = `SELECT p.*, c.name AS category, c.slug AS category_slug, c.parent_id AS category_parent_id
-             FROM products p
-             LEFT JOIN categories c ON c.id = p.category_id`;
-  const params = [];
-  if (req.query.category_id) {
-    if (req.query.category_id === 'uncategorized') {
-      sql += ' WHERE p.category_id IS NULL';
-    } else {
-      sql += ' WHERE p.category_id = ?';
-      params.push(Number(req.query.category_id));
+  try {
+    let sql = `SELECT p.*, c.name AS category, c.slug AS category_slug, c.parent_id AS category_parent_id
+               FROM public.products p
+               LEFT JOIN public.categories c ON c.id = p.category_id`;
+    const params = [];
+    if (req.query.category_id) {
+      if (req.query.category_id === 'uncategorized') {
+        sql += ' WHERE p.category_id IS NULL';
+      } else {
+        params.push(Number(req.query.category_id));
+        sql += ' WHERE p.category_id = $1';
+      }
     }
+    sql += ' ORDER BY p.id DESC';
+    const { rows } = await query(sql, params);
+    res.json(rows.map(formatProduct));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
-  sql += ' ORDER BY p.id DESC';
-  const [rows] = await pool.query(sql, params);
-  res.json(rows.map(formatProduct));
 });
 
 app.post('/api/admin/products', auth, async (req, res) => {
@@ -1306,12 +1256,13 @@ app.post('/api/admin/products', auth, async (req, res) => {
     const images = JSON.stringify(parseMedia(b.images));
     const videos = JSON.stringify(parseMedia(b.videos));
 
-    const [result] = await pool.query(
-      `INSERT INTO products (
+    const { rows } = await query(
+      `INSERT INTO public.products (
         name, slug, category_id, brand, model, sku, short_description, description, specifications,
         purchase_price, selling_price, discount_price, stock, min_stock, warranty, images, videos,
         featured, best_selling, published
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17::jsonb, $18, $19, $20)
+      RETURNING id`,
       [
         name,
         slug,
@@ -1330,12 +1281,12 @@ app.post('/api/admin/products', auth, async (req, res) => {
         b.warranty || '',
         images,
         videos,
-        b.featured ? 1 : 0,
-        b.best_selling ? 1 : 0,
-        b.published === false || b.published === 0 ? 0 : 1
+        Boolean(b.featured),
+        Boolean(b.best_selling),
+        !(b.published === false || b.published === 0)
       ]
     );
-    res.status(201).json({ id: result.insertId, slug, message: 'Product created' });
+    res.status(201).json({ id: Number(rows[0].id), slug, message: 'Product created' });
   } catch (err) {
     res.status(400).json({ message: err.message });
   }
@@ -1348,20 +1299,30 @@ app.put('/api/admin/products/:id', auth, async (req, res) => {
   if (!name) return res.status(400).json({ message: 'Product name is required' });
 
   try {
+    const { rows: oldRows } = await query(
+      'SELECT images, videos FROM public.products WHERE id = $1 LIMIT 1',
+      [id]
+    );
+    const oldMedia = oldRows[0]
+      ? [...parseMedia(oldRows[0].images), ...parseMedia(oldRows[0].videos)]
+      : [];
+
     const slug = await ensureUniqueSlug('products', b.slug || name, id);
     const sku = b.sku && String(b.sku).trim() ? String(b.sku).trim() : null;
     const categoryId = b.category_id ? Number(b.category_id) : null;
-    const images = JSON.stringify(parseMedia(b.images));
-    const videos = JSON.stringify(parseMedia(b.videos));
+    const nextImages = parseMedia(b.images);
+    const nextVideos = parseMedia(b.videos);
+    const images = JSON.stringify(nextImages);
+    const videos = JSON.stringify(nextVideos);
 
-    await pool.query(
-      `UPDATE products SET
-        name = ?, slug = ?, category_id = ?, brand = ?, model = ?, sku = ?,
-        short_description = ?, description = ?, specifications = ?,
-        purchase_price = ?, selling_price = ?, discount_price = ?,
-        stock = ?, min_stock = ?, warranty = ?, images = ?, videos = ?,
-        featured = ?, best_selling = ?, published = ?
-       WHERE id = ?`,
+    await query(
+      `UPDATE public.products SET
+        name = $1, slug = $2, category_id = $3, brand = $4, model = $5, sku = $6,
+        short_description = $7, description = $8, specifications = $9,
+        purchase_price = $10, selling_price = $11, discount_price = $12,
+        stock = $13, min_stock = $14, warranty = $15, images = $16::jsonb, videos = $17::jsonb,
+        featured = $18, best_selling = $19, published = $20
+       WHERE id = $21`,
       [
         name,
         slug,
@@ -1380,12 +1341,15 @@ app.put('/api/admin/products/:id', auth, async (req, res) => {
         b.warranty || '',
         images,
         videos,
-        b.featured ? 1 : 0,
-        b.best_selling ? 1 : 0,
-        b.published === false || b.published === 0 ? 0 : 1,
+        Boolean(b.featured),
+        Boolean(b.best_selling),
+        !(b.published === false || b.published === 0),
         id
       ]
     );
+    const nextSet = new Set([...nextImages, ...nextVideos]);
+    const removed = oldMedia.filter((u) => !nextSet.has(u));
+    if (removed.length) await cleanupUnusedBucketMedia(removed);
     res.json({ message: 'Product updated' });
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -1393,397 +1357,747 @@ app.put('/api/admin/products/:id', auth, async (req, res) => {
 });
 
 app.delete('/api/admin/products/:id', auth, async (req, res) => {
-  await pool.query('DELETE FROM products WHERE id = ?', [Number(req.params.id)]);
-  res.json({ message: 'Product deleted' });
+  const id = Number(req.params.id);
+  try {
+    const { rows: oldRows } = await query(
+      'SELECT images, videos FROM public.products WHERE id = $1 LIMIT 1',
+      [id]
+    );
+    await query('DELETE FROM public.products WHERE id = $1', [id]);
+    if (oldRows[0]) {
+      await cleanupUnusedBucketMedia([
+        ...parseMedia(oldRows[0].images),
+        ...parseMedia(oldRows[0].videos)
+      ]);
+    }
+    res.json({ message: 'Product deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
-app.post('/api/uploads', auth, (req, res) => {
-  upload.array('files', 10)(req, res, (err) => {
+app.post('/api/uploads', auth, requireStaff, (req, res) => {
+  upload.array('files', 10)(req, res, async (err) => {
     if (err) {
       return res.status(400).json({ message: err.message || 'Upload failed' });
     }
-    res.json({
-      files: (req.files || []).map((f) => ({
-        url: `/uploads/${f.filename}`,
-        name: f.originalname,
-        type: f.mimetype.startsWith('video/') ? 'video' : 'image',
-        mimetype: f.mimetype,
-        size: f.size
-      }))
-    });
+    try {
+      const rawFolder = String(req.query?.folder || 'media').trim().toLowerCase();
+      const folder = ALLOWED_MEDIA_FOLDERS.has(rawFolder) ? rawFolder : 'media';
+      const uploaded = [];
+
+      for (const f of req.files || []) {
+        if (storageBucket && supabaseAdmin) {
+          if (!f.buffer) {
+            throw new Error('Missing file buffer for Supabase Storage upload');
+          }
+          const ext = path.extname(f.originalname || '').toLowerCase();
+          const safeBase = path
+            .basename(f.originalname || 'file', ext)
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .slice(0, 32);
+          const objectPath = `${folder}/${Date.now()}-${Math.round(Math.random() * 1e6)}-${safeBase || 'media'}${ext}`;
+          const { error: uploadErr } = await supabaseAdmin.storage
+            .from(storageBucket)
+            .upload(objectPath, f.buffer, { contentType: f.mimetype, upsert: false });
+          if (uploadErr) throw new Error(uploadErr.message);
+          const { data: pub } = supabaseAdmin.storage.from(storageBucket).getPublicUrl(objectPath);
+          uploaded.push({
+            url: pub.publicUrl,
+            path: objectPath,
+            bucket: storageBucket,
+            name: f.originalname,
+            type: f.mimetype.startsWith('video/') ? 'video' : 'image',
+            mimetype: f.mimetype,
+            size: f.size
+          });
+        } else {
+          uploaded.push({
+            url: `/uploads/${f.filename}`,
+            name: f.originalname,
+            type: f.mimetype.startsWith('video/') ? 'video' : 'image',
+            mimetype: f.mimetype,
+            size: f.size
+          });
+        }
+      }
+      res.json({ files: uploaded });
+    } catch (uploadErr) {
+      res.status(400).json({ message: uploadErr.message || 'Upload failed' });
+    }
   });
+});
+
+app.delete('/api/uploads', auth, requireStaff, async (req, res) => {
+  try {
+    if (!storageBucket || !supabaseAdmin) {
+      return res.status(400).json({ message: 'Supabase Storage is not configured' });
+    }
+    const rawUrl = String(req.body?.url || req.query?.url || '').trim();
+    const rawPath = String(req.body?.path || req.query?.path || '').trim().replace(/^\/+/, '');
+    const objectPath = rawUrl ? extractBucketObjectPath(rawUrl) : rawPath;
+    if (!objectPath) {
+      return res.status(400).json({ message: 'Valid storage URL or object path is required' });
+    }
+    if (rawUrl && (await isMediaUrlReferenced(rawUrl))) {
+      return res.status(409).json({ message: 'Media is still referenced by an existing record' });
+    }
+    const { error: delErr } = await supabaseAdmin.storage.from(storageBucket).remove([objectPath]);
+    if (delErr) return res.status(400).json({ message: delErr.message });
+    res.json({ deleted: true, path: objectPath, bucket: storageBucket });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 // Orders
 app.post('/api/orders', async (req, res) => {
   const b = req.body || {};
-  const conn = await pool.getConnection();
   try {
-    await conn.beginTransaction();
+    const result = await withTransaction(async (client) => {
+      let customerId = b.customer_id ? Number(b.customer_id) : null;
+      if (!customerId && b.customer_name) {
+        const existing = b.phone
+          ? (await client.query('SELECT id FROM public.customers WHERE phone = $1 LIMIT 1', [b.phone])).rows
+          : [];
+        if (existing.length) {
+          customerId = Number(existing[0].id);
+        } else {
+          const custRes = await client.query(
+            'INSERT INTO public.customers (name, phone, whatsapp, address, email) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+            [b.customer_name, b.phone || '', b.phone || '', b.address || '', b.email || '']
+          );
+          customerId = Number(custRes.rows[0].id);
+        }
+      }
 
-    let customerId = b.customer_id || null;
-    if (!customerId && b.customer_name) {
-      const [existing] = b.phone
-        ? await conn.query('SELECT id FROM customers WHERE phone = ? LIMIT 1', [b.phone])
-        : [[]];
-      if (existing.length) {
-        customerId = existing[0].id;
-      } else {
-        const [custRes] = await conn.query(
-          'INSERT INTO customers (name, phone, whatsapp, address, email) VALUES (?, ?, ?, ?, ?)',
-          [b.customer_name, b.phone || '', b.phone || '', b.address || '', b.email || '']
+      const subtotal = (b.items || []).reduce((sum, i) => sum + Number(i.price) * Number(i.quantity), 0);
+      const discount = Number(b.discount || 0);
+      const delivery = Number(b.delivery || 0);
+      const total = Math.max(0, subtotal - discount + delivery);
+      const orderNumber = `ORD-${Date.now().toString().slice(-8)}`;
+
+      const orderRes = await client.query(
+        `INSERT INTO public.orders (
+          order_number, customer_id, source, status, subtotal, discount, delivery, total,
+          payment_method, payment_status, customer_name, phone, address, notes
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        RETURNING id`,
+        [
+          orderNumber,
+          customerId,
+          'website',
+          'Pending',
+          subtotal,
+          discount,
+          delivery,
+          total,
+          b.payment_method || 'Cash',
+          'Pending',
+          b.customer_name || '',
+          b.phone || '',
+          b.address || '',
+          b.notes || ''
+        ]
+      );
+      const orderId = Number(orderRes.rows[0].id);
+
+      for (const item of b.items || []) {
+        const { rows: prodRows } = await client.query(
+          'SELECT id, stock, purchase_price, selling_price FROM public.products WHERE id = $1 FOR UPDATE',
+          [Number(item.product_id)]
         );
-        customerId = custRes.insertId;
+        const product = prodRows[0];
+        if (!product || Number(product.stock) < Number(item.quantity)) {
+          throw new Error(`Insufficient stock for ${item.name || 'product'}`);
+        }
+        await client.query('UPDATE public.products SET stock = stock - $1 WHERE id = $2', [
+          Number(item.quantity),
+          product.id
+        ]);
+        await client.query(
+          'INSERT INTO public.inventory_movements (product_id, type, quantity, reference, note) VALUES ($1, $2, $3, $4, $5)',
+          [product.id, 'SALE', -Number(item.quantity), orderNumber, 'Website order']
+        );
+        await client.query(
+          'INSERT INTO public.order_items (order_id, product_id, quantity, price, purchase_cost) VALUES ($1, $2, $3, $4, $5)',
+          [orderId, product.id, Number(item.quantity), Number(item.price), Number(product.purchase_price || 0)]
+        );
       }
-    }
 
-    const subtotal = (b.items || []).reduce((sum, i) => sum + Number(i.price) * Number(i.quantity), 0);
-    const discount = Number(b.discount || 0);
-    const delivery = Number(b.delivery || 0);
-    const total = Math.max(0, subtotal - discount + delivery);
-    const orderNumber = `ORD-${Date.now().toString().slice(-8)}`;
-
-    const [orderRes] = await conn.query(
-      `INSERT INTO orders (
-        order_number, customer_id, source, status, subtotal, discount, delivery, total,
-        payment_method, payment_status, customer_name, phone, address, notes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        orderNumber,
-        customerId,
-        'website',
-        'Pending',
-        subtotal,
-        discount,
-        delivery,
-        total,
-        b.payment_method || 'Cash',
-        'Pending',
-        b.customer_name || '',
-        b.phone || '',
-        b.address || '',
-        b.notes || ''
-      ]
-    );
-    const orderId = orderRes.insertId;
-
-    for (const item of b.items || []) {
-      const [prodRows] = await conn.query(
-        'SELECT id, stock, purchase_price, selling_price FROM products WHERE id = ? FOR UPDATE',
-        [item.product_id]
-      );
-      const product = prodRows[0];
-      if (!product || Number(product.stock) < Number(item.quantity)) {
-        throw new Error(`Insufficient stock for ${item.name || 'product'}`);
-      }
-      await conn.query('UPDATE products SET stock = stock - ? WHERE id = ?', [Number(item.quantity), product.id]);
-      await conn.query(
-        'INSERT INTO inventory_movements (product_id, type, quantity, reference, note) VALUES (?, ?, ?, ?, ?)',
-        [product.id, 'SALE', -Number(item.quantity), orderNumber, 'Website order']
-      );
-      await conn.query(
-        'INSERT INTO order_items (order_id, product_id, quantity, price, purchase_cost) VALUES (?, ?, ?, ?, ?)',
-        [orderId, product.id, Number(item.quantity), Number(item.price), Number(product.purchase_price || 0)]
-      );
-    }
-
-    await conn.commit();
-    res.status(201).json({ id: orderId, orderNumber, total });
+      return { id: orderId, orderNumber, total };
+    });
+    res.status(201).json(result);
   } catch (err) {
-    await conn.rollback();
     res.status(409).json({ message: err.message });
-  } finally {
-    conn.release();
   }
 });
 
 app.get('/api/admin/orders', auth, requireAdmin, async (_req, res) => {
-  const [rows] = await pool.query(
-    `SELECT o.*, c.name AS customer_name_db
-     FROM orders o
-     LEFT JOIN customers c ON c.id = o.customer_id
-     ORDER BY o.id DESC`
-  );
-  res.json(rows.map((o) => ({ ...o, total: Number(o.total || 0), subtotal: Number(o.subtotal || 0) })));
+  try {
+    const { rows } = await query(
+      `SELECT o.*, c.name AS customer_name_db
+       FROM public.orders o
+       LEFT JOIN public.customers c ON c.id = o.customer_id
+       ORDER BY o.id DESC`
+    );
+    res.json(
+      rows.map((o) => ({
+        ...o,
+        id: Number(o.id),
+        total: Number(o.total || 0),
+        subtotal: Number(o.subtotal || 0),
+        discount: Number(o.discount || 0),
+        delivery: Number(o.delivery || 0)
+      }))
+    );
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.put('/api/admin/orders/:id/status', auth, requireAdmin, async (req, res) => {
-  await pool.query('UPDATE orders SET status = ? WHERE id = ?', [req.body.status, Number(req.params.id)]);
-  res.json({ message: 'Status updated' });
+  try {
+    await query('UPDATE public.orders SET status = $1 WHERE id = $2', [
+      req.body.status,
+      Number(req.params.id)
+    ]);
+    res.json({ message: 'Status updated' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// Payments Management
+app.get('/api/admin/payments', auth, requireAdmin, async (req, res) => {
+  try {
+    const conditions = [];
+    const params = [];
+
+    if (req.query.sale_id) {
+      params.push(Number(req.query.sale_id));
+      conditions.push(`p.sale_id = $${params.length}`);
+    }
+    if (req.query.method && req.query.method !== 'All') {
+      params.push(String(req.query.method));
+      conditions.push(`p.method = $${params.length}`);
+    }
+    if (req.query.from) {
+      params.push(String(req.query.from));
+      conditions.push(`COALESCE(p.payment_date, p.created_at)::date >= $${params.length}::date`);
+    }
+    if (req.query.to) {
+      params.push(String(req.query.to));
+      conditions.push(`COALESCE(p.payment_date, p.created_at)::date <= $${params.length}::date`);
+    }
+    if (req.query.search) {
+      params.push(`%${String(req.query.search).trim()}%`);
+      const idx = params.length;
+      conditions.push(
+        `(COALESCE(s.sale_number, '') ILIKE $${idx} OR COALESCE(c.name, '') ILIKE $${idx} OR COALESCE(c.phone, '') ILIKE $${idx} OR COALESCE(p.reference, '') ILIKE $${idx} OR p.method ILIKE $${idx})`
+      );
+    }
+
+    const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const { rows } = await query(
+      `SELECT p.*,
+              o.order_number,
+              s.sale_number,
+              s.total AS sale_total,
+              s.paid_amount AS sale_paid_amount,
+              s.payment_status AS sale_payment_status,
+              GREATEST(0, COALESCE(s.total, 0) - COALESCE(s.paid_amount, 0)) AS remaining_balance,
+              c.name AS customer_name,
+              c.phone AS customer_phone
+       FROM public.payments p
+       LEFT JOIN public.orders o ON o.id = p.order_id
+       LEFT JOIN public.sales s ON s.id = p.sale_id
+       LEFT JOIN public.customers c ON c.id = p.customer_id
+       ${whereSql}
+       ORDER BY COALESCE(p.payment_date, p.created_at) DESC, p.id DESC`,
+      params
+    );
+
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        id: Number(r.id),
+        sale_id: r.sale_id ? Number(r.sale_id) : null,
+        order_id: r.order_id ? Number(r.order_id) : null,
+        customer_id: r.customer_id ? Number(r.customer_id) : null,
+        amount: Number(r.amount || 0),
+        sale_total: r.sale_total !== null && r.sale_total !== undefined ? Number(r.sale_total) : null,
+        sale_paid_amount:
+          r.sale_paid_amount !== null && r.sale_paid_amount !== undefined
+            ? Number(r.sale_paid_amount)
+            : null,
+        remaining_balance:
+          r.remaining_balance !== null && r.remaining_balance !== undefined
+            ? Number(r.remaining_balance)
+            : 0
+      }))
+    );
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+app.post('/api/admin/payments', auth, requireAdmin, async (req, res) => {
+  const b = req.body || {};
+  const amount = Number(b.amount || 0);
+  const method = String(b.method || 'Cash').trim();
+  const saleId = b.sale_id ? Number(b.sale_id) : null;
+  const orderId = b.order_id ? Number(b.order_id) : null;
+  const paymentDate = b.payment_date ? new Date(b.payment_date) : new Date();
+  const validDate = Number.isNaN(paymentDate.getTime()) ? new Date() : paymentDate;
+
+  if (!amount || amount <= 0) {
+    return res.status(400).json({ message: 'Payment amount must be greater than 0' });
+  }
+  if (!method) {
+    return res.status(400).json({ message: 'Payment method is required' });
+  }
+
+  try {
+    const result = await withTransaction(async (client) => {
+      let customerId = b.customer_id ? Number(b.customer_id) : null;
+      let saleSummary = null;
+
+      if (saleId) {
+        const { rows: saleRows } = await client.query(
+          'SELECT id, sale_number, customer_id, total, paid_amount FROM public.sales WHERE id = $1 FOR UPDATE',
+          [saleId]
+        );
+        const sale = saleRows[0];
+        if (!sale) throw new Error('Sales invoice not found');
+
+        const saleTotal = Number(sale.total || 0);
+        const alreadyPaid = Number(sale.paid_amount || 0);
+        const remaining = Math.max(0, Number((saleTotal - alreadyPaid).toFixed(2)));
+        if (remaining <= 0) {
+          throw new Error(`Invoice ${sale.sale_number} is already fully paid`);
+        }
+        if (amount > remaining + 0.01) {
+          throw new Error(
+            `Payment amount (${amount}) exceeds remaining balance (${remaining}) on ${sale.sale_number}`
+          );
+        }
+
+        if (!customerId && sale.customer_id) {
+          customerId = Number(sale.customer_id);
+        }
+
+        const { rows: payRows } = await client.query(
+          `INSERT INTO public.payments (order_id, sale_id, customer_id, amount, method, status, reference, payment_date, notes)
+           VALUES ($1, $2, $3, $4, $5, 'Paid', $6, $7, $8)
+           RETURNING *`,
+          [
+            orderId,
+            saleId,
+            customerId,
+            amount,
+            method,
+            String(b.reference || '').trim(),
+            validDate.toISOString(),
+            String(b.notes || '').trim()
+          ]
+        );
+
+        const nextPaid = Math.min(saleTotal, Number((alreadyPaid + amount).toFixed(2)));
+        const nextStatus = nextPaid >= saleTotal - 0.01 ? 'Paid' : nextPaid > 0 ? 'Partial' : 'Unpaid';
+        await client.query(
+          'UPDATE public.sales SET paid_amount = $1, payment_status = $2 WHERE id = $3',
+          [nextPaid, nextStatus, saleId]
+        );
+
+        saleSummary = {
+          sale_id: saleId,
+          sale_number: sale.sale_number,
+          sale_total: saleTotal,
+          sale_paid_amount: nextPaid,
+          remaining_balance: Math.max(0, Number((saleTotal - nextPaid).toFixed(2))),
+          sale_payment_status: nextStatus
+        };
+
+        return {
+          ...payRows[0],
+          id: Number(payRows[0].id),
+          amount: Number(payRows[0].amount),
+          ...saleSummary
+        };
+      }
+
+      const { rows } = await client.query(
+        `INSERT INTO public.payments (order_id, sale_id, customer_id, amount, method, status, reference, payment_date, notes)
+         VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING *`,
+        [
+          orderId,
+          customerId,
+          amount,
+          method,
+          String(b.status || 'Paid'),
+          String(b.reference || '').trim(),
+          validDate.toISOString(),
+          String(b.notes || '').trim()
+        ]
+      );
+      if (orderId && String(b.status || 'Paid') === 'Paid') {
+        await client.query("UPDATE public.orders SET payment_status = 'Paid' WHERE id = $1", [orderId]);
+      }
+      return { ...rows[0], id: Number(rows[0].id), amount: Number(rows[0].amount) };
+    });
+
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
 });
 
 // Dashboard & Monthly Profit Analytics
 app.get('/api/admin/dashboard', auth, requireAdmin, async (req, res) => {
-  const period = req.query.period || 'monthly';
-  const daysMap = { daily: 1, weekly: 7, monthly: 30, yearly: 365 };
-  const days = daysMap[period] || 30;
+  try {
+    const period = req.query.period || 'monthly';
+    const daysMap = { daily: 1, weekly: 7, monthly: 30, yearly: 365 };
+    const days = daysMap[period] || 30;
 
-  const [[{ c: totalProducts }]] = await pool.query('SELECT COUNT(*) AS c FROM products');
-  const [[{ c: totalCustomers }]] = await pool.query('SELECT COUNT(*) AS c FROM customers');
-  const [[{ c: totalOrders }]] = await pool.query('SELECT COUNT(*) AS c FROM orders');
-  const [[{ c: pendingOrders }]] = await pool.query(
-    "SELECT COUNT(*) AS c FROM orders WHERE status NOT IN ('Completed','Cancelled','Returned')"
-  );
-  const [[{ c: totalInstallations }]] = await pool.query(
-    "SELECT COUNT(*) AS c FROM installation_projects WHERE status NOT IN ('Completed','Cancelled')"
-  );
-  const [[{ c: stock }]] = await pool.query('SELECT COALESCE(SUM(stock), 0) AS c FROM products');
-  const [[{ c: lowStock }]] = await pool.query('SELECT COUNT(*) AS c FROM products WHERE stock <= min_stock');
+    const [
+      totalProductsR,
+      totalCustomersR,
+      totalOrdersR,
+      pendingOrdersR,
+      totalInstallationsR,
+      stockR,
+      lowStockR
+    ] = await Promise.all([
+      query('SELECT COUNT(*)::int AS c FROM public.products'),
+      query('SELECT COUNT(*)::int AS c FROM public.customers'),
+      query('SELECT COUNT(*)::int AS c FROM public.orders'),
+      query(
+        "SELECT COUNT(*)::int AS c FROM public.orders WHERE status NOT IN ('Completed','Cancelled','Returned')"
+      ),
+      query(
+        "SELECT COUNT(*)::int AS c FROM public.installation_projects WHERE status NOT IN ('Completed','Cancelled')"
+      ),
+      query('SELECT COALESCE(SUM(stock), 0)::bigint AS c FROM public.products'),
+      query('SELECT COUNT(*)::int AS c FROM public.products WHERE stock <= min_stock')
+    ]);
 
-  // Period revenue & profit (Completed website orders + POS counter sales)
-  const [[{ c: ordersRevenue }]] = await pool.query(
-    `SELECT COALESCE(SUM(total), 0) AS c FROM orders WHERE status = 'Completed' AND created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)`,
-    [days]
-  );
-  const [[{ c: totalSales }]] = await pool.query(
-    `SELECT COALESCE(SUM(total), 0) AS c FROM sales WHERE created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)`,
-    [days]
-  );
-  const [[{ c: ordersProfit }]] = await pool.query(
-    `SELECT COALESCE(SUM((oi.price - oi.purchase_cost) * oi.quantity), 0) AS c
-     FROM order_items oi
-     INNER JOIN orders o ON o.id = oi.order_id
-     WHERE o.status = 'Completed' AND o.created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)`,
-    [days]
-  );
-  const [[{ c: posProfit }]] = await pool.query(
-    `SELECT COALESCE(SUM((si.price - si.purchase_cost) * si.quantity), 0) AS c
-     FROM sale_items si
-     INNER JOIN sales s ON s.id = si.sale_id
-     WHERE s.created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)`,
-    [days]
-  );
-  const [[{ c: expenses }]] = await pool.query(
-    `SELECT COALESCE(SUM(amount), 0) AS c FROM expenses WHERE STR_TO_DATE(NULLIF(date, ''), '%Y-%m-%d') >= DATE_SUB(CURDATE(), INTERVAL ? DAY)`,
-    [days]
-  );
+    const totalProducts = totalProductsR.rows[0].c;
+    const totalCustomers = totalCustomersR.rows[0].c;
+    const totalOrders = totalOrdersR.rows[0].c;
+    const pendingOrders = pendingOrdersR.rows[0].c;
+    const totalInstallations = totalInstallationsR.rows[0].c;
+    const stock = stockR.rows[0].c;
+    const lowStock = lowStockR.rows[0].c;
 
-  // Current calendar month totals (YYYY-MM)
-  const currentMonth = new Date().toISOString().slice(0, 7);
-  const [[{ c: monthOrdersRev, n: monthOrdersCount }]] = await pool.query(
-    `SELECT COALESCE(SUM(total), 0) AS c, COUNT(*) AS n FROM orders
-     WHERE status = 'Completed' AND DATE_FORMAT(created_at, '%Y-%m') = ?`,
-    [currentMonth]
-  );
-  const [[{ c: monthPosRev, n: monthPosCount }]] = await pool.query(
-    `SELECT COALESCE(SUM(total), 0) AS c, COUNT(*) AS n FROM sales
-     WHERE DATE_FORMAT(created_at, '%Y-%m') = ?`,
-    [currentMonth]
-  );
-  const [[{ c: monthOrdersProfit }]] = await pool.query(
-    `SELECT COALESCE(SUM((oi.price - oi.purchase_cost) * oi.quantity), 0) AS c
-     FROM order_items oi INNER JOIN orders o ON o.id = oi.order_id
-     WHERE o.status = 'Completed' AND DATE_FORMAT(o.created_at, '%Y-%m') = ?`,
-    [currentMonth]
-  );
-  const [[{ c: monthPosProfit }]] = await pool.query(
-    `SELECT COALESCE(SUM((si.price - si.purchase_cost) * si.quantity), 0) AS c
-     FROM sale_items si INNER JOIN sales s ON s.id = si.sale_id
-     WHERE DATE_FORMAT(s.created_at, '%Y-%m') = ?`,
-    [currentMonth]
-  );
-  const [[{ c: monthExpenses }]] = await pool.query(
-    `SELECT COALESCE(SUM(amount), 0) AS c FROM expenses WHERE LEFT(date, 7) = ?`,
-    [currentMonth]
-  );
+    // Period revenue & profit (Completed website orders + POS counter sales)
+    const [ordersRevR, totalSalesR, ordersProfitR, posProfitR, expensesR] = await Promise.all([
+      query(
+        `SELECT COALESCE(SUM(total), 0) AS c
+         FROM public.orders
+         WHERE status = 'Completed' AND created_at >= NOW() - ($1 * INTERVAL '1 day')`,
+        [days]
+      ),
+      query(
+        `SELECT COALESCE(SUM(total), 0) AS c
+         FROM public.sales
+         WHERE created_at >= NOW() - ($1 * INTERVAL '1 day')`,
+        [days]
+      ),
+      query(
+        `SELECT COALESCE(SUM((oi.price - oi.purchase_cost) * oi.quantity), 0) AS c
+         FROM public.order_items oi
+         INNER JOIN public.orders o ON o.id = oi.order_id
+         WHERE o.status = 'Completed' AND o.created_at >= NOW() - ($1 * INTERVAL '1 day')`,
+        [days]
+      ),
+      query(
+        `SELECT COALESCE(SUM((si.price - si.purchase_cost) * si.quantity), 0) AS c
+         FROM public.sale_items si
+         INNER JOIN public.sales s ON s.id = si.sale_id
+         WHERE s.created_at >= NOW() - ($1 * INTERVAL '1 day')`,
+        [days]
+      ),
+      query(
+        `SELECT COALESCE(SUM(amount), 0) AS c
+         FROM public.expenses
+         WHERE (CASE WHEN date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN date::date ELSE NULL END)
+               >= CURRENT_DATE - ($1 * INTERVAL '1 day')`,
+        [days]
+      )
+    ]);
 
-  const [recentOrders] = await pool.query('SELECT * FROM orders ORDER BY id DESC LIMIT 6');
+    const ordersRevenue = ordersRevR.rows[0].c;
+    const totalSales = totalSalesR.rows[0].c;
+    const ordersProfit = ordersProfitR.rows[0].c;
+    const posProfit = posProfitR.rows[0].c;
+    const expenses = expensesR.rows[0].c;
 
-  // Build Monthly Sales & Profit Chart (last 12 months)
-  const [mOrders] = await pool.query(
-    `SELECT DATE_FORMAT(o.created_at, '%Y-%m') AS m,
-            COALESCE(SUM(o.total), 0) AS rev
-     FROM orders o
-     WHERE o.status NOT IN ('Cancelled','Returned')
-       AND o.created_at >= DATE_SUB(CURDATE(), INTERVAL 12 MONTH)
-     GROUP BY m`
-  );
-  const [mOrderProfits] = await pool.query(
-    `SELECT DATE_FORMAT(o.created_at, '%Y-%m') AS m,
-            COALESCE(SUM((oi.price - oi.purchase_cost) * oi.quantity), 0) AS prof
-     FROM order_items oi
-     INNER JOIN orders o ON o.id = oi.order_id
-     WHERE o.status NOT IN ('Cancelled','Returned')
-       AND o.created_at >= DATE_SUB(CURDATE(), INTERVAL 12 MONTH)
-     GROUP BY m`
-  );
-  const [mSales] = await pool.query(
-    `SELECT DATE_FORMAT(s.created_at, '%Y-%m') AS m,
-            COALESCE(SUM(s.total), 0) AS rev
-     FROM sales s
-     WHERE s.created_at >= DATE_SUB(CURDATE(), INTERVAL 12 MONTH)
-     GROUP BY m`
-  );
-  const [mSaleProfits] = await pool.query(
-    `SELECT DATE_FORMAT(s.created_at, '%Y-%m') AS m,
-            COALESCE(SUM((si.price - si.purchase_cost) * si.quantity), 0) AS prof
-     FROM sale_items si
-     INNER JOIN sales s ON s.id = si.sale_id
-     WHERE s.created_at >= DATE_SUB(CURDATE(), INTERVAL 12 MONTH)
-     GROUP BY m`
-  );
-  const [mExpenses] = await pool.query(
-    `SELECT LEFT(date, 7) AS m, COALESCE(SUM(amount), 0) AS exp
-     FROM expenses
-     WHERE date <> ''
-     GROUP BY m`
-  );
+    // Current calendar month totals (YYYY-MM)
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    const [monthOrdersR, monthPosR, monthOrdersProfR, monthPosProfR, monthExpR] = await Promise.all([
+      query(
+        `SELECT COALESCE(SUM(total), 0) AS c, COUNT(*)::int AS n
+         FROM public.orders
+         WHERE status = 'Completed' AND TO_CHAR(created_at, 'YYYY-MM') = $1`,
+        [currentMonth]
+      ),
+      query(
+        `SELECT COALESCE(SUM(total), 0) AS c, COUNT(*)::int AS n
+         FROM public.sales
+         WHERE TO_CHAR(created_at, 'YYYY-MM') = $1`,
+        [currentMonth]
+      ),
+      query(
+        `SELECT COALESCE(SUM((oi.price - oi.purchase_cost) * oi.quantity), 0) AS c
+         FROM public.order_items oi
+         INNER JOIN public.orders o ON o.id = oi.order_id
+         WHERE o.status = 'Completed' AND TO_CHAR(o.created_at, 'YYYY-MM') = $1`,
+        [currentMonth]
+      ),
+      query(
+        `SELECT COALESCE(SUM((si.price - si.purchase_cost) * si.quantity), 0) AS c
+         FROM public.sale_items si
+         INNER JOIN public.sales s ON s.id = si.sale_id
+         WHERE TO_CHAR(s.created_at, 'YYYY-MM') = $1`,
+        [currentMonth]
+      ),
+      query(`SELECT COALESCE(SUM(amount), 0) AS c FROM public.expenses WHERE LEFT(date, 7) = $1`, [
+        currentMonth
+      ])
+    ]);
 
-  const bucket = new Map();
-  const ensureBucket = (m) => {
-    if (!bucket.has(m)) bucket.set(m, { label: m, sales: 0, grossProfit: 0, expenses: 0, profit: 0 });
-    return bucket.get(m);
-  };
-  for (const r of mOrders) ensureBucket(r.m).sales += Number(r.rev || 0);
-  for (const r of mSales) ensureBucket(r.m).sales += Number(r.rev || 0);
-  for (const r of mOrderProfits) ensureBucket(r.m).grossProfit += Number(r.prof || 0);
-  for (const r of mSaleProfits) ensureBucket(r.m).grossProfit += Number(r.prof || 0);
-  for (const r of mExpenses) ensureBucket(r.m).expenses += Number(r.exp || 0);
-  ensureBucket(currentMonth);
+    const { rows: recentOrders } = await query('SELECT * FROM public.orders ORDER BY id DESC LIMIT 6');
 
-  const monthlyChart = Array.from(bucket.values())
-    .sort((a, b) => a.label.localeCompare(b.label))
-    .map((item) => ({
-      ...item,
-      profit: Number((item.grossProfit - item.expenses).toFixed(2)),
-      value: Number(item.sales.toFixed(2))
-    }));
+    // Build Monthly Sales & Profit Chart (last 12 months)
+    const [mOrdersR, mOrderProfitsR, mSalesR, mSaleProfitsR, mExpensesR] = await Promise.all([
+      query(
+        `SELECT TO_CHAR(o.created_at, 'YYYY-MM') AS m,
+                COALESCE(SUM(o.total), 0) AS rev
+         FROM public.orders o
+         WHERE o.status NOT IN ('Cancelled','Returned')
+           AND o.created_at >= (CURRENT_DATE - INTERVAL '12 months')
+         GROUP BY m`
+      ),
+      query(
+        `SELECT TO_CHAR(o.created_at, 'YYYY-MM') AS m,
+                COALESCE(SUM((oi.price - oi.purchase_cost) * oi.quantity), 0) AS prof
+         FROM public.order_items oi
+         INNER JOIN public.orders o ON o.id = oi.order_id
+         WHERE o.status NOT IN ('Cancelled','Returned')
+           AND o.created_at >= (CURRENT_DATE - INTERVAL '12 months')
+         GROUP BY m`
+      ),
+      query(
+        `SELECT TO_CHAR(s.created_at, 'YYYY-MM') AS m,
+                COALESCE(SUM(s.total), 0) AS rev
+         FROM public.sales s
+         WHERE s.created_at >= (CURRENT_DATE - INTERVAL '12 months')
+         GROUP BY m`
+      ),
+      query(
+        `SELECT TO_CHAR(s.created_at, 'YYYY-MM') AS m,
+                COALESCE(SUM((si.price - si.purchase_cost) * si.quantity), 0) AS prof
+         FROM public.sale_items si
+         INNER JOIN public.sales s ON s.id = si.sale_id
+         WHERE s.created_at >= (CURRENT_DATE - INTERVAL '12 months')
+         GROUP BY m`
+      ),
+      query(
+        `SELECT LEFT(date, 7) AS m, COALESCE(SUM(amount), 0) AS exp
+         FROM public.expenses
+         WHERE date <> ''
+         GROUP BY m`
+      )
+    ]);
 
-  const periodRevenue = Number(ordersRevenue) + Number(totalSales);
-  const periodGrossProfit = Number(ordersProfit) + Number(posProfit);
-  const periodNetProfit = periodGrossProfit - Number(expenses);
+    const bucket = new Map();
+    const ensureBucket = (m) => {
+      if (!bucket.has(m)) {
+        bucket.set(m, { label: m, sales: 0, grossProfit: 0, expenses: 0, profit: 0 });
+      }
+      return bucket.get(m);
+    };
+    for (const r of mOrdersR.rows) ensureBucket(r.m).sales += Number(r.rev || 0);
+    for (const r of mSalesR.rows) ensureBucket(r.m).sales += Number(r.rev || 0);
+    for (const r of mOrderProfitsR.rows) ensureBucket(r.m).grossProfit += Number(r.prof || 0);
+    for (const r of mSaleProfitsR.rows) ensureBucket(r.m).grossProfit += Number(r.prof || 0);
+    for (const r of mExpensesR.rows) ensureBucket(r.m).expenses += Number(r.exp || 0);
+    ensureBucket(currentMonth);
 
-  const thisMonthRevenue = Number(monthOrdersRev) + Number(monthPosRev);
-  const thisMonthGrossProfit = Number(monthOrdersProfit) + Number(monthPosProfit);
-  const thisMonthNetProfit = thisMonthGrossProfit - Number(monthExpenses);
+    const monthlyChart = Array.from(bucket.values())
+      .sort((a, b) => a.label.localeCompare(b.label))
+      .map((item) => ({
+        ...item,
+        profit: Number((item.grossProfit - item.expenses).toFixed(2)),
+        value: Number(item.sales.toFixed(2))
+      }));
 
-  res.json({
-    totalProducts: Number(totalProducts),
-    totalCustomers: Number(totalCustomers),
-    totalOrders: Number(totalOrders),
-    totalInstallations: Number(totalInstallations),
-    totalSales: Number(totalSales),
-    ordersRevenue: Number(ordersRevenue),
-    revenue: periodRevenue,
-    grossProfit: periodGrossProfit,
-    netProfit: periodNetProfit,
-    pendingOrders: Number(pendingOrders),
-    stock: Number(stock),
-    lowStock: Number(lowStock),
-    expenses: Number(expenses),
-    currentMonth,
-    thisMonth: {
-      month: currentMonth,
-      revenue: thisMonthRevenue,
-      grossProfit: thisMonthGrossProfit,
-      expenses: Number(monthExpenses),
-      netProfit: thisMonthNetProfit,
-      ordersCount: Number(monthOrdersCount),
-      posSalesCount: Number(monthPosCount)
-    },
-    recentOrders: recentOrders.map((o) => ({ ...o, total: Number(o.total || 0) })),
-    chart: monthlyChart
-  });
+    const periodRevenue = Number(ordersRevenue) + Number(totalSales);
+    const periodGrossProfit = Number(ordersProfit) + Number(posProfit);
+    const periodNetProfit = periodGrossProfit - Number(expenses);
+
+    const monthOrdersRev = monthOrdersR.rows[0].c;
+    const monthOrdersCount = monthOrdersR.rows[0].n;
+    const monthPosRev = monthPosR.rows[0].c;
+    const monthPosCount = monthPosR.rows[0].n;
+    const monthOrdersProfit = monthOrdersProfR.rows[0].c;
+    const monthPosProfit = monthPosProfR.rows[0].c;
+    const monthExpenses = monthExpR.rows[0].c;
+
+    const thisMonthRevenue = Number(monthOrdersRev) + Number(monthPosRev);
+    const thisMonthGrossProfit = Number(monthOrdersProfit) + Number(monthPosProfit);
+    const thisMonthNetProfit = thisMonthGrossProfit - Number(monthExpenses);
+
+    res.json({
+      totalProducts: Number(totalProducts),
+      totalCustomers: Number(totalCustomers),
+      totalOrders: Number(totalOrders),
+      totalInstallations: Number(totalInstallations),
+      totalSales: Number(totalSales),
+      ordersRevenue: Number(ordersRevenue),
+      revenue: periodRevenue,
+      grossProfit: periodGrossProfit,
+      netProfit: periodNetProfit,
+      pendingOrders: Number(pendingOrders),
+      stock: Number(stock),
+      lowStock: Number(lowStock),
+      expenses: Number(expenses),
+      currentMonth,
+      thisMonth: {
+        month: currentMonth,
+        revenue: thisMonthRevenue,
+        grossProfit: thisMonthGrossProfit,
+        expenses: Number(monthExpenses),
+        netProfit: thisMonthNetProfit,
+        ordersCount: Number(monthOrdersCount),
+        posSalesCount: Number(monthPosCount)
+      },
+      recentOrders: recentOrders.map((o) => ({ ...o, id: Number(o.id), total: Number(o.total || 0) })),
+      chart: monthlyChart
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.get('/api/admin/dashboard/stock-value', auth, requireAdmin, async (_req, res) => {
-  const [rows] = await pool.query(
-    `SELECT p.id, p.name, p.sku, p.stock, p.purchase_price, p.selling_price,
-            COALESCE(c.name, 'Uncategorized') AS category
-     FROM products p
-     LEFT JOIN categories c ON c.id = p.category_id
-     ORDER BY category ASC, p.name ASC`
-  );
-  let totalPurchaseValue = 0;
-  let totalRetailValue = 0;
-  let totalUnits = 0;
-  const byCategoryMap = new Map();
-  const items = rows.map((r) => {
-    const stock = Number(r.stock || 0);
-    const purchasePrice = Number(r.purchase_price || 0);
-    const sellingPrice = Number(r.selling_price || 0);
-    const purchaseTotal = stock * purchasePrice;
-    const retailTotal = stock * sellingPrice;
-    totalUnits += stock;
-    totalPurchaseValue += purchaseTotal;
-    totalRetailValue += retailTotal;
+  try {
+    const { rows } = await query(
+      `SELECT p.id, p.name, p.sku, p.stock, p.purchase_price, p.selling_price,
+              COALESCE(c.name, 'Uncategorized') AS category
+       FROM public.products p
+       LEFT JOIN public.categories c ON c.id = p.category_id
+       ORDER BY category ASC, p.name ASC`
+    );
+    let totalPurchaseValue = 0;
+    let totalRetailValue = 0;
+    let totalUnits = 0;
+    const byCategoryMap = new Map();
+    const items = rows.map((r) => {
+      const stockVal = Number(r.stock || 0);
+      const purchasePrice = Number(r.purchase_price || 0);
+      const sellingPrice = Number(r.selling_price || 0);
+      const purchaseTotal = stockVal * purchasePrice;
+      const retailTotal = stockVal * sellingPrice;
+      totalUnits += stockVal;
+      totalPurchaseValue += purchaseTotal;
+      totalRetailValue += retailTotal;
 
-    const cat = r.category || 'Uncategorized';
-    if (!byCategoryMap.has(cat)) {
-      byCategoryMap.set(cat, { category: cat, productCount: 0, units: 0, purchaseValue: 0 });
-    }
-    const bucket = byCategoryMap.get(cat);
-    bucket.productCount += 1;
-    bucket.units += stock;
-    bucket.purchaseValue += purchaseTotal;
+      const cat = r.category || 'Uncategorized';
+      if (!byCategoryMap.has(cat)) {
+        byCategoryMap.set(cat, { category: cat, productCount: 0, units: 0, purchaseValue: 0 });
+      }
+      const bucket = byCategoryMap.get(cat);
+      bucket.productCount += 1;
+      bucket.units += stockVal;
+      bucket.purchaseValue += purchaseTotal;
 
-    return {
-      id: r.id,
-      name: r.name,
-      sku: r.sku,
-      category: cat,
-      stock,
-      purchase_price: purchasePrice,
-      purchase_total: purchaseTotal
-    };
-  });
+      return {
+        id: Number(r.id),
+        name: r.name,
+        sku: r.sku,
+        category: cat,
+        stock: stockVal,
+        purchase_price: purchasePrice,
+        purchase_total: purchaseTotal
+      };
+    });
 
-  res.json({
-    calculatedAt: new Date().toISOString(),
-    totalProducts: items.length,
-    totalUnits,
-    totalPurchaseValue,
-    totalRetailValue,
-    byCategory: Array.from(byCategoryMap.values()),
-    items
-  });
+    res.json({
+      calculatedAt: new Date().toISOString(),
+      totalProducts: items.length,
+      totalUnits,
+      totalPurchaseValue,
+      totalRetailValue,
+      byCategory: Array.from(byCategoryMap.values()),
+      items
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.get('/api/admin/reports/monthly', auth, requireAdmin, async (_req, res) => {
-  const [rows] = await pool.query('SELECT * FROM monthly_reports ORDER BY month_key DESC');
-  res.json(
-    rows.map((r) => ({
-      ...r,
-      total_revenue: Number(r.total_revenue || 0),
-      gross_profit: Number(r.gross_profit || 0),
-      expenses: Number(r.expenses || 0),
-      net_profit: Number(r.net_profit || 0)
-    }))
-  );
+  try {
+    const { rows } = await query('SELECT * FROM public.monthly_reports ORDER BY month_key DESC');
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        id: Number(r.id),
+        total_revenue: Number(r.total_revenue || 0),
+        gross_profit: Number(r.gross_profit || 0),
+        expenses: Number(r.expenses || 0),
+        net_profit: Number(r.net_profit || 0)
+      }))
+    );
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.post('/api/admin/reports/monthly', auth, requireAdmin, async (req, res) => {
   const b = req.body || {};
   const monthKey = String(b.month_key || new Date().toISOString().slice(0, 7)).trim();
-  await pool.query(
-    `INSERT INTO monthly_reports
-      (month_key, total_revenue, gross_profit, expenses, net_profit, orders_count, pos_sales_count, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON DUPLICATE KEY UPDATE
-      total_revenue = VALUES(total_revenue),
-      gross_profit = VALUES(gross_profit),
-      expenses = VALUES(expenses),
-      net_profit = VALUES(net_profit),
-      orders_count = VALUES(orders_count),
-      pos_sales_count = VALUES(pos_sales_count),
-      notes = VALUES(notes)`,
-    [
-      monthKey,
-      Number(b.total_revenue || 0),
-      Number(b.gross_profit || 0),
-      Number(b.expenses || 0),
-      Number(b.net_profit || 0),
-      Number(b.orders_count || 0),
-      Number(b.pos_sales_count || 0),
-      String(b.notes || '')
-    ]
-  );
-  res.status(201).json({ message: `Monthly report for ${monthKey} saved to database!` });
+  try {
+    await query(
+      `INSERT INTO public.monthly_reports
+        (month_key, total_revenue, gross_profit, expenses, net_profit, orders_count, pos_sales_count, notes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (month_key) DO UPDATE SET
+        total_revenue = EXCLUDED.total_revenue,
+        gross_profit = EXCLUDED.gross_profit,
+        expenses = EXCLUDED.expenses,
+        net_profit = EXCLUDED.net_profit,
+        orders_count = EXCLUDED.orders_count,
+        pos_sales_count = EXCLUDED.pos_sales_count,
+        notes = EXCLUDED.notes`,
+      [
+        monthKey,
+        Number(b.total_revenue || 0),
+        Number(b.gross_profit || 0),
+        Number(b.expenses || 0),
+        Number(b.net_profit || 0),
+        Number(b.orders_count || 0),
+        Number(b.pos_sales_count || 0),
+        String(b.notes || '')
+      ]
+    );
+    res.status(201).json({ message: `Monthly report for ${monthKey} saved to database!` });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.delete('/api/admin/reports/monthly/:id', auth, requireAdmin, async (req, res) => {
-  await pool.query('DELETE FROM monthly_reports WHERE id = ?', [Number(req.params.id)]);
-  res.json({ message: 'Report deleted' });
+  try {
+    await query('DELETE FROM public.monthly_reports WHERE id = $1', [Number(req.params.id)]);
+    res.json({ message: 'Report deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.post('/api/admin/dashboard/clean', auth, requireAdmin, async (req, res) => {
@@ -1798,116 +2112,194 @@ app.post('/api/admin/dashboard/clean', auth, requireAdmin, async (req, res) => {
     return res.status(400).json({ message: 'Select at least one record type to clean.' });
   }
 
-  const conn = await pool.getConnection();
   try {
-    await conn.beginTransaction();
-    const cleared = [];
-    if (clearOrders) {
-      await conn.query('DELETE FROM order_items');
-      await conn.query('DELETE FROM payments WHERE order_id IS NOT NULL');
-      await conn.query('DELETE FROM orders');
-      cleared.push('Website Orders');
-    }
-    if (clearSales) {
-      await conn.query('DELETE FROM sale_items');
-      await conn.query('DELETE FROM sales');
-      cleared.push('POS Sales');
-    }
-    if (clearExpenses) {
-      await conn.query('DELETE FROM expenses');
-      cleared.push('Expenses');
-    }
-    if (clearReports) {
-      await conn.query('DELETE FROM monthly_reports');
-      cleared.push('Monthly Reports');
-    }
-    if (clearInstallations) {
-      await conn.query('DELETE FROM installation_projects');
-      cleared.push('Installation Requests');
-    }
-    await conn.commit();
-    const [[{ stockLeft }]] = await pool.query('SELECT COALESCE(SUM(stock), 0) AS stockLeft FROM products');
+    const cleared = await withTransaction(async (client) => {
+      const done = [];
+      if (clearOrders) {
+        await client.query('DELETE FROM public.order_items');
+        await client.query('DELETE FROM public.payments WHERE order_id IS NOT NULL');
+        await client.query('DELETE FROM public.orders');
+        done.push('Website Orders');
+      }
+      if (clearSales) {
+        await client.query('DELETE FROM public.sale_items');
+        await client.query('DELETE FROM public.payments WHERE sale_id IS NOT NULL');
+        await client.query('DELETE FROM public.sales');
+        done.push('POS Sales');
+      }
+      if (clearExpenses) {
+        await client.query('DELETE FROM public.expenses');
+        done.push('Expenses');
+      }
+      if (clearReports) {
+        await client.query('DELETE FROM public.monthly_reports');
+        done.push('Monthly Reports');
+      }
+      if (clearInstallations) {
+        await client.query('DELETE FROM public.installation_projects');
+        done.push('Installation Requests');
+      }
+      return done;
+    });
+
+    const { rows } = await query('SELECT COALESCE(SUM(stock), 0)::bigint AS stock_left FROM public.products');
+    const stockLeft = Number(rows[0]?.stock_left || 0);
     res.json({
       cleared,
-      stockPreserved: Number(stockLeft || 0),
-      message: `Cleaned: ${cleared.join(', ')}. Available Stock (${Number(
-        stockLeft || 0
-      )} units) & Stock Purchase Amount remain 100% intact.`
+      stockPreserved: stockLeft,
+      message: `Cleaned: ${cleared.join(', ')}. Available Stock (${stockLeft} units) & Stock Purchase Amount remain 100% intact.`
     });
   } catch (err) {
-    await conn.rollback();
     res.status(500).json({ message: err.message || 'Could not clean overview records' });
-  } finally {
-    conn.release();
   }
 });
 
 // Customers
 app.get('/api/admin/customers', auth, requireAdmin, async (_req, res) => {
-  const [rows] = await pool.query('SELECT * FROM customers ORDER BY id DESC');
-  res.json(rows);
+  try {
+    const { rows } = await query('SELECT * FROM public.customers ORDER BY id DESC');
+    res.json(
+      rows.map((c) => ({ ...c, id: Number(c.id), balance: Number(c.balance || 0) }))
+    );
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.post('/api/admin/customers', auth, requireAdmin, async (req, res) => {
   const b = req.body || {};
-  const [r] = await pool.query(
-    'INSERT INTO customers (name, phone, whatsapp, email, address) VALUES (?, ?, ?, ?, ?)',
-    [b.name, b.phone || '', b.whatsapp || b.phone || '', b.email || '', b.address || '']
-  );
-  res.status(201).json({ id: r.insertId });
+  if (!String(b.name || '').trim()) {
+    return res.status(400).json({ message: 'Customer name is required' });
+  }
+  try {
+    const { rows } = await query(
+      `INSERT INTO public.customers (name, phone, whatsapp, email, address)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id`,
+      [String(b.name).trim(), b.phone || '', b.whatsapp || b.phone || '', b.email || '', b.address || '']
+    );
+    res.status(201).json({ id: Number(rows[0].id) });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+app.put('/api/admin/customers/:id', auth, requireAdmin, async (req, res) => {
+  const b = req.body || {};
+  if (!String(b.name || '').trim()) {
+    return res.status(400).json({ message: 'Customer name is required' });
+  }
+  try {
+    await query(
+      `UPDATE public.customers
+       SET name = $1, phone = $2, whatsapp = $3, email = $4, address = $5, balance = $6
+       WHERE id = $7`,
+      [
+        String(b.name).trim(),
+        b.phone || '',
+        b.whatsapp || b.phone || '',
+        b.email || '',
+        b.address || '',
+        Number(b.balance || 0),
+        Number(req.params.id)
+      ]
+    );
+    res.json({ message: 'Customer updated' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+app.delete('/api/admin/customers/:id', auth, requireAdmin, async (req, res) => {
+  try {
+    await query('DELETE FROM public.customers WHERE id = $1', [Number(req.params.id)]);
+    res.json({ message: 'Customer deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 // Installations
 app.get('/api/admin/installations', auth, async (_req, res) => {
-  const [rows] = await pool.query('SELECT * FROM installation_projects ORDER BY id DESC');
-  res.json(rows);
+  try {
+    const { rows } = await query('SELECT * FROM public.installation_projects ORDER BY id DESC');
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        id: Number(r.id),
+        progress: Number(r.progress || 0),
+        labor_cost: Number(r.labor_cost || 0),
+        expense: Number(r.expense || 0)
+      }))
+    );
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.post('/api/installations', async (req, res) => {
   const b = req.body || {};
-  const [r] = await pool.query(
-    'INSERT INTO installation_projects (customer_name, phone, address, capacity, details) VALUES (?, ?, ?, ?, ?)',
-    [b.name || '', b.phone || '', b.address || '', b.capacity || '', b.details || '']
-  );
-  res.status(201).json({ id: r.insertId, message: 'Installation request submitted' });
+  try {
+    const { rows } = await query(
+      `INSERT INTO public.installation_projects (customer_name, phone, address, capacity, details)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id`,
+      [b.name || '', b.phone || '', b.address || '', b.capacity || '', b.details || '']
+    );
+    res.status(201).json({ id: Number(rows[0].id), message: 'Installation request submitted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.put('/api/admin/installations/:id', auth, async (req, res) => {
   const b = req.body || {};
-  await pool.query(
-    `UPDATE installation_projects SET
-      status = ?, team = ?, scheduled_date = ?, progress = ?, labor_cost = ?, expense = ?, details = ?
-     WHERE id = ?`,
-    [
-      b.status || 'New Request',
-      b.team || '',
-      b.scheduled_date || '',
-      Number(b.progress || 0),
-      Number(b.labor_cost || 0),
-      Number(b.expense || 0),
-      b.details || '',
-      Number(req.params.id)
-    ]
-  );
-  res.json({ message: 'Project updated' });
+  try {
+    await query(
+      `UPDATE public.installation_projects SET
+        status = $1, team = $2, scheduled_date = $3, progress = $4, labor_cost = $5, expense = $6, details = $7
+       WHERE id = $8`,
+      [
+        b.status || 'New Request',
+        b.team || '',
+        b.scheduled_date || '',
+        Number(b.progress || 0),
+        Number(b.labor_cost || 0),
+        Number(b.expense || 0),
+        b.details || '',
+        Number(req.params.id)
+      ]
+    );
+    res.json({ message: 'Project updated' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.delete('/api/admin/installations/:id', auth, async (req, res) => {
-  await pool.query('DELETE FROM installation_projects WHERE id = ?', [Number(req.params.id)]);
-  res.json({ message: 'Installation request deleted' });
+  try {
+    await query('DELETE FROM public.installation_projects WHERE id = $1', [Number(req.params.id)]);
+    res.json({ message: 'Installation request deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 // Installation Gallery (Category-wise Solar & Inverter Installations)
 app.get('/api/installation-gallery', async (req, res) => {
-  let sql = 'SELECT * FROM installation_gallery';
-  const params = [];
-  if (req.query.category && req.query.category !== 'All') {
-    sql += ' WHERE category = ?';
-    params.push(req.query.category);
+  try {
+    let sql = 'SELECT * FROM public.installation_gallery';
+    const params = [];
+    if (req.query.category && req.query.category !== 'All') {
+      sql += ' WHERE category = $1';
+      params.push(req.query.category);
+    }
+    sql += ' ORDER BY sort_order ASC, id ASC';
+    const { rows } = await query(sql, params);
+    res.json(rows.map((r) => ({ ...r, id: Number(r.id), sort_order: Number(r.sort_order || 0) })));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
-  sql += ' ORDER BY sort_order ASC, id ASC';
-  const [rows] = await pool.query(sql, params);
-  res.json(rows);
 });
 
 app.post('/api/admin/installation-gallery', auth, async (req, res) => {
@@ -1918,22 +2310,29 @@ app.post('/api/admin/installation-gallery', auth, async (req, res) => {
   if (!category || !title || !imageUrl) {
     return res.status(400).json({ message: 'Category, title and a valid image URL are required' });
   }
-  const [r] = await pool.query(
-    'INSERT INTO installation_gallery (category, title, capacity, location, description, image_url, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    [
-      category,
-      title,
-      b.capacity || '',
-      b.location || '',
-      b.description || '',
-      imageUrl,
-      Number(b.sort_order || 0)
-    ]
-  );
-  res.status(201).json({ id: r.insertId, message: 'Installation item added' });
+  try {
+    const { rows } = await query(
+      `INSERT INTO public.installation_gallery (category, title, capacity, location, description, image_url, sort_order)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id`,
+      [
+        category,
+        title,
+        b.capacity || '',
+        b.location || '',
+        b.description || '',
+        imageUrl,
+        Number(b.sort_order || 0)
+      ]
+    );
+    res.status(201).json({ id: Number(rows[0].id), message: 'Installation item added' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.put('/api/admin/installation-gallery/:id', auth, async (req, res) => {
+  const id = Number(req.params.id);
   const b = req.body || {};
   const category = String(b.category || '').trim();
   const title = String(b.title || '').trim();
@@ -1941,59 +2340,96 @@ app.put('/api/admin/installation-gallery/:id', auth, async (req, res) => {
   if (!category || !title || !imageUrl) {
     return res.status(400).json({ message: 'Category, title and a valid image URL are required' });
   }
-  await pool.query(
-    `UPDATE installation_gallery SET
-      category = ?, title = ?, capacity = ?, location = ?, description = ?, image_url = ?, sort_order = ?
-     WHERE id = ?`,
-    [
-      category,
-      title,
-      b.capacity || '',
-      b.location || '',
-      b.description || '',
-      imageUrl,
-      Number(b.sort_order || 0),
-      Number(req.params.id)
-    ]
-  );
-  res.json({ message: 'Installation item updated' });
+  try {
+    const { rows: oldRows } = await query(
+      'SELECT image_url FROM public.installation_gallery WHERE id = $1 LIMIT 1',
+      [id]
+    );
+    const prevUrl = oldRows[0]?.image_url || '';
+    await query(
+      `UPDATE public.installation_gallery SET
+        category = $1, title = $2, capacity = $3, location = $4, description = $5, image_url = $6, sort_order = $7
+       WHERE id = $8`,
+      [
+        category,
+        title,
+        b.capacity || '',
+        b.location || '',
+        b.description || '',
+        imageUrl,
+        Number(b.sort_order || 0),
+        id
+      ]
+    );
+    if (prevUrl && prevUrl !== imageUrl) {
+      await cleanupUnusedBucketMedia([prevUrl]);
+    }
+    res.json({ message: 'Installation item updated' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.delete('/api/admin/installation-gallery/:id', auth, async (req, res) => {
-  await pool.query('DELETE FROM installation_gallery WHERE id = ?', [Number(req.params.id)]);
-  res.json({ message: 'Installation item deleted' });
+  const id = Number(req.params.id);
+  try {
+    const { rows: oldRows } = await query(
+      'SELECT image_url FROM public.installation_gallery WHERE id = $1 LIMIT 1',
+      [id]
+    );
+    await query('DELETE FROM public.installation_gallery WHERE id = $1', [id]);
+    if (oldRows[0]?.image_url) {
+      await cleanupUnusedBucketMedia([oldRows[0].image_url]);
+    }
+    res.json({ message: 'Installation item deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 // Completed Projects & Project Categories
-const formatCompletedProject = (p) => ({
-  ...p,
-  category_id: p.category_id !== null && p.category_id !== undefined ? Number(p.category_id) : null,
-  featured: Number(p.featured || 0),
-  published: Number(p.published ?? 1),
-  images: parseMedia(p.images),
-  videos: parseMedia(p.videos)
-});
-
 app.get('/api/project-categories', async (_req, res) => {
-  const [rows] = await pool.query(
-    `SELECT c.*, COUNT(CASE WHEN p.published = 1 THEN 1 END) AS project_count
-     FROM project_categories c
-     LEFT JOIN completed_projects p ON p.category_id = c.id
-     GROUP BY c.id
-     ORDER BY c.sort_order ASC, c.name ASC`
-  );
-  res.json(rows.map((c) => ({ ...c, project_count: Number(c.project_count || 0), sort_order: Number(c.sort_order || 0) })));
+  try {
+    const { rows } = await query(
+      `SELECT c.*, COUNT(CASE WHEN p.published = TRUE THEN 1 END)::int AS project_count
+       FROM public.project_categories c
+       LEFT JOIN public.completed_projects p ON p.category_id = c.id
+       GROUP BY c.id
+       ORDER BY c.sort_order ASC, c.name ASC`
+    );
+    res.json(
+      rows.map((c) => ({
+        ...c,
+        id: Number(c.id),
+        project_count: Number(c.project_count || 0),
+        sort_order: Number(c.sort_order || 0)
+      }))
+    );
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.get('/api/admin/project-categories', auth, async (_req, res) => {
-  const [rows] = await pool.query(
-    `SELECT c.*, COUNT(p.id) AS project_count
-     FROM project_categories c
-     LEFT JOIN completed_projects p ON p.category_id = c.id
-     GROUP BY c.id
-     ORDER BY c.sort_order ASC, c.name ASC`
-  );
-  res.json(rows.map((c) => ({ ...c, project_count: Number(c.project_count || 0), sort_order: Number(c.sort_order || 0) })));
+  try {
+    const { rows } = await query(
+      `SELECT c.*, COUNT(p.id)::int AS project_count
+       FROM public.project_categories c
+       LEFT JOIN public.completed_projects p ON p.category_id = c.id
+       GROUP BY c.id
+       ORDER BY c.sort_order ASC, c.name ASC`
+    );
+    res.json(
+      rows.map((c) => ({
+        ...c,
+        id: Number(c.id),
+        project_count: Number(c.project_count || 0),
+        sort_order: Number(c.sort_order || 0)
+      }))
+    );
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.post('/api/admin/project-categories', auth, async (req, res) => {
@@ -2003,16 +2439,27 @@ app.post('/api/admin/project-categories', auth, async (req, res) => {
   const sortOrder = Number(req.body?.sort_order || 0);
 
   try {
-    const [dup] = await pool.query('SELECT id FROM project_categories WHERE LOWER(name) = LOWER(?) LIMIT 1', [name]);
-    if (dup.length) return res.status(409).json({ message: 'A project category with this name already exists' });
+    const { rows: dup } = await query(
+      'SELECT id FROM public.project_categories WHERE LOWER(name) = LOWER($1) LIMIT 1',
+      [name]
+    );
+    if (dup.length) {
+      return res.status(409).json({ message: 'A project category with this name already exists' });
+    }
 
     const slug = await ensureUniqueSlug('project_categories', req.body?.slug || name);
-    const [result] = await pool.query(
-      'INSERT INTO project_categories (name, slug, description, sort_order) VALUES (?, ?, ?, ?)',
+    const { rows } = await query(
+      `INSERT INTO public.project_categories (name, slug, description, sort_order)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
       [name, slug, description, sortOrder]
     );
-    const [[created]] = await pool.query('SELECT * FROM project_categories WHERE id = ?', [result.insertId]);
-    res.status(201).json({ ...created, project_count: 0, message: 'Project category created' });
+    res.status(201).json({
+      ...rows[0],
+      id: Number(rows[0].id),
+      project_count: 0,
+      message: 'Project category created'
+    });
   } catch (err) {
     res.status(400).json({ message: err.message });
   }
@@ -2026,15 +2473,17 @@ app.put('/api/admin/project-categories/:id', auth, async (req, res) => {
   const sortOrder = Number(req.body?.sort_order || 0);
 
   try {
-    const [dup] = await pool.query(
-      'SELECT id FROM project_categories WHERE LOWER(name) = LOWER(?) AND id <> ? LIMIT 1',
+    const { rows: dup } = await query(
+      'SELECT id FROM public.project_categories WHERE LOWER(name) = LOWER($1) AND id <> $2 LIMIT 1',
       [name, id]
     );
-    if (dup.length) return res.status(409).json({ message: 'Another project category already uses this name' });
+    if (dup.length) {
+      return res.status(409).json({ message: 'Another project category already uses this name' });
+    }
 
     const slug = await ensureUniqueSlug('project_categories', req.body?.slug || name, id);
-    await pool.query(
-      'UPDATE project_categories SET name = ?, slug = ?, description = ?, sort_order = ? WHERE id = ?',
+    await query(
+      'UPDATE public.project_categories SET name = $1, slug = $2, description = $3, sort_order = $4 WHERE id = $5',
       [name, slug, description, sortOrder, id]
     );
     res.json({ message: 'Project category updated' });
@@ -2044,33 +2493,45 @@ app.put('/api/admin/project-categories/:id', auth, async (req, res) => {
 });
 
 app.delete('/api/admin/project-categories/:id', auth, async (req, res) => {
-  await pool.query('DELETE FROM project_categories WHERE id = ?', [Number(req.params.id)]);
-  res.json({ message: 'Project category deleted' });
+  try {
+    await query('DELETE FROM public.project_categories WHERE id = $1', [Number(req.params.id)]);
+    res.json({ message: 'Project category deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.get('/api/projects', async (req, res) => {
-  let sql = `SELECT p.*, c.name AS category, c.slug AS category_slug
-             FROM completed_projects p
-             LEFT JOIN project_categories c ON c.id = p.category_id
-             WHERE p.published = 1`;
-  const params = [];
-  if (req.query.category && req.query.category !== 'All') {
-    sql += ' AND (c.slug = ? OR c.name = ?)';
-    params.push(req.query.category, req.query.category);
+  try {
+    let sql = `SELECT p.*, c.name AS category, c.slug AS category_slug
+               FROM public.completed_projects p
+               LEFT JOIN public.project_categories c ON c.id = p.category_id
+               WHERE p.published = TRUE`;
+    const params = [];
+    if (req.query.category && req.query.category !== 'All') {
+      params.push(req.query.category);
+      sql += ' AND (c.slug = $1 OR c.name = $1)';
+    }
+    sql += ' ORDER BY p.id DESC';
+    const { rows } = await query(sql, params);
+    res.json(rows.map(formatCompletedProject));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
-  sql += ' ORDER BY p.id DESC';
-  const [rows] = await pool.query(sql, params);
-  res.json(rows.map(formatCompletedProject));
 });
 
 app.get('/api/admin/projects', auth, async (_req, res) => {
-  const [rows] = await pool.query(
-    `SELECT p.*, c.name AS category, c.slug AS category_slug
-     FROM completed_projects p
-     LEFT JOIN project_categories c ON c.id = p.category_id
-     ORDER BY p.id DESC`
-  );
-  res.json(rows.map(formatCompletedProject));
+  try {
+    const { rows } = await query(
+      `SELECT p.*, c.name AS category, c.slug AS category_slug
+       FROM public.completed_projects p
+       LEFT JOIN public.project_categories c ON c.id = p.category_id
+       ORDER BY p.id DESC`
+    );
+    res.json(rows.map(formatCompletedProject));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.post('/api/admin/projects', auth, async (req, res) => {
@@ -2078,10 +2539,11 @@ app.post('/api/admin/projects', auth, async (req, res) => {
   const title = String(b.title || '').trim();
   if (!title) return res.status(400).json({ message: 'Project title is required' });
   try {
-    const [r] = await pool.query(
-      `INSERT INTO completed_projects
+    const { rows } = await query(
+      `INSERT INTO public.completed_projects
        (category_id, title, location, capacity, completion_date, description, images, videos, featured, published)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10)
+       RETURNING id`,
       [
         b.category_id ? Number(b.category_id) : null,
         title,
@@ -2091,26 +2553,37 @@ app.post('/api/admin/projects', auth, async (req, res) => {
         b.description || '',
         JSON.stringify(parseMedia(b.images)),
         JSON.stringify(parseMedia(b.videos)),
-        b.featured ? 1 : 0,
-        b.published === false || b.published === 0 ? 0 : 1
+        Boolean(b.featured),
+        !(b.published === false || b.published === 0)
       ]
     );
-    res.status(201).json({ id: r.insertId, message: 'Completed project added' });
+    res.status(201).json({ id: Number(rows[0].id), message: 'Completed project added' });
   } catch (err) {
     res.status(400).json({ message: err.message });
   }
 });
 
 app.put('/api/admin/projects/:id', auth, async (req, res) => {
+  const id = Number(req.params.id);
   const b = req.body || {};
   const title = String(b.title || '').trim();
   if (!title) return res.status(400).json({ message: 'Project title is required' });
   try {
-    await pool.query(
-      `UPDATE completed_projects SET
-        category_id = ?, title = ?, location = ?, capacity = ?, completion_date = ?,
-        description = ?, images = ?, videos = ?, featured = ?, published = ?
-       WHERE id = ?`,
+    const { rows: oldRows } = await query(
+      'SELECT images, videos FROM public.completed_projects WHERE id = $1 LIMIT 1',
+      [id]
+    );
+    const oldMedia = oldRows[0]
+      ? [...parseMedia(oldRows[0].images), ...parseMedia(oldRows[0].videos)]
+      : [];
+    const nextImages = parseMedia(b.images);
+    const nextVideos = parseMedia(b.videos);
+
+    await query(
+      `UPDATE public.completed_projects SET
+        category_id = $1, title = $2, location = $3, capacity = $4, completion_date = $5,
+        description = $6, images = $7::jsonb, videos = $8::jsonb, featured = $9, published = $10
+       WHERE id = $11`,
       [
         b.category_id ? Number(b.category_id) : null,
         title,
@@ -2118,13 +2591,16 @@ app.put('/api/admin/projects/:id', auth, async (req, res) => {
         b.capacity || '',
         b.completion_date || '',
         b.description || '',
-        JSON.stringify(parseMedia(b.images)),
-        JSON.stringify(parseMedia(b.videos)),
-        b.featured ? 1 : 0,
-        b.published === false || b.published === 0 ? 0 : 1,
-        Number(req.params.id)
+        JSON.stringify(nextImages),
+        JSON.stringify(nextVideos),
+        Boolean(b.featured),
+        !(b.published === false || b.published === 0),
+        id
       ]
     );
+    const nextSet = new Set([...nextImages, ...nextVideos]);
+    const removed = oldMedia.filter((u) => !nextSet.has(u));
+    if (removed.length) await cleanupUnusedBucketMedia(removed);
     res.json({ message: 'Completed project updated' });
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -2132,83 +2608,68 @@ app.put('/api/admin/projects/:id', auth, async (req, res) => {
 });
 
 app.delete('/api/admin/projects/:id', auth, async (req, res) => {
-  await pool.query('DELETE FROM completed_projects WHERE id = ?', [Number(req.params.id)]);
-  res.json({ message: 'Completed project deleted' });
-});
-
-// POS (Point of Sale)
-app.get('/api/admin/sales', auth, requireAdmin, async (_req, res) => {
-  const [rows] = await pool.query(
-    `SELECT s.*, c.name AS customer_name, c.phone AS customer_phone,
-            COUNT(si.id) AS item_count
-     FROM sales s
-     LEFT JOIN customers c ON c.id = s.customer_id
-     LEFT JOIN sale_items si ON si.sale_id = s.id
-     GROUP BY s.id
-     ORDER BY s.id DESC
-     LIMIT 50`
-  );
-  res.json(
-    rows.map((s) => ({
-      ...s,
-      subtotal: Number(s.subtotal || 0),
-      discount: Number(s.discount || 0),
-      total: Number(s.total || 0),
-      item_count: Number(s.item_count || 0)
-    }))
-  );
-});
-
-app.get('/api/admin/sales/:id', auth, requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
-  const [saleRows] = await pool.query(
-    `SELECT s.*, c.name AS customer_name, c.phone AS customer_phone
-     FROM sales s
-     LEFT JOIN customers c ON c.id = s.customer_id
-     WHERE s.id = ? LIMIT 1`,
-    [id]
-  );
-  if (!saleRows.length) return res.status(404).json({ message: 'Sale not found' });
-  const [items] = await pool.query(
-    `SELECT si.*, p.name, p.sku
-     FROM sale_items si
-     LEFT JOIN products p ON p.id = si.product_id
-     WHERE si.sale_id = ?`,
-    [id]
-  );
-  const s = saleRows[0];
-  res.json({
-    ...s,
-    subtotal: Number(s.subtotal || 0),
-    discount: Number(s.discount || 0),
-    total: Number(s.total || 0),
-    items: items.map((i) => ({ ...i, price: Number(i.price || 0), quantity: Number(i.quantity || 0) }))
-  });
+  try {
+    const { rows: oldRows } = await query(
+      'SELECT images, videos FROM public.completed_projects WHERE id = $1 LIMIT 1',
+      [id]
+    );
+    await query('DELETE FROM public.completed_projects WHERE id = $1', [id]);
+    if (oldRows[0]) {
+      await cleanupUnusedBucketMedia([
+        ...parseMedia(oldRows[0].images),
+        ...parseMedia(oldRows[0].videos)
+      ]);
+    }
+    res.json({ message: 'Completed project deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
-app.post('/api/admin/pos/sale', auth, requireAdmin, async (req, res) => {
-  const b = req.body || {};
+// Shared transactional helper for POS counter sales and Sales Management invoices
+async function createSaleInvoice(b, { source, prefix, movementType, forceFullPayment = false }) {
   const items = Array.isArray(b.items) ? b.items : [];
-  if (!items.length) return res.status(400).json({ message: 'Add at least one product to complete the sale' });
+  if (!items.length) {
+    throw new Error('Add at least one product to complete the sale');
+  }
 
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-
+  return withTransaction(async (client) => {
     let customerId = b.customer_id ? Number(b.customer_id) : null;
-    const customerName = String(b.customer_name || '').trim();
-    const customerPhone = String(b.phone || '').trim();
-    if (!customerId && (customerName || customerPhone)) {
+    let customerName = String(b.customer_name || '').trim();
+    let customerPhone = String(b.phone || '').trim();
+    let customerAddress = String(b.address || '').trim();
+
+    if (customerId) {
+      const { rows: custRows } = await client.query(
+        'SELECT id, name, phone, address FROM public.customers WHERE id = $1 LIMIT 1',
+        [customerId]
+      );
+      if (custRows[0]) {
+        customerName = customerName || custRows[0].name || '';
+        customerPhone = customerPhone || custRows[0].phone || '';
+        customerAddress = customerAddress || custRows[0].address || '';
+      } else {
+        customerId = null;
+      }
+    } else if (customerName || customerPhone) {
       if (customerPhone) {
-        const [existing] = await conn.query('SELECT id FROM customers WHERE phone = ? LIMIT 1', [customerPhone]);
-        if (existing.length) customerId = existing[0].id;
+        const { rows: existing } = await client.query(
+          'SELECT id, name, phone, address FROM public.customers WHERE phone = $1 LIMIT 1',
+          [customerPhone]
+        );
+        if (existing.length) {
+          customerId = Number(existing[0].id);
+          customerName = customerName || existing[0].name || '';
+          customerAddress = customerAddress || existing[0].address || '';
+        }
       }
       if (!customerId) {
-        const [custRes] = await conn.query(
-          'INSERT INTO customers (name, phone, whatsapp) VALUES (?, ?, ?)',
-          [customerName || 'Walk-in Customer', customerPhone, customerPhone]
+        const { rows: custRes } = await client.query(
+          'INSERT INTO public.customers (name, phone, whatsapp, address) VALUES ($1, $2, $3, $4) RETURNING id',
+          [customerName || 'Walk-in Customer', customerPhone, customerPhone, customerAddress]
         );
-        customerId = custRes.insertId;
+        customerId = Number(custRes[0].id);
       }
     }
 
@@ -2218,8 +2679,8 @@ app.post('/api/admin/pos/sale', auth, requireAdmin, async (req, res) => {
     for (const item of items) {
       const qty = Number(item.quantity || 0);
       if (qty < 1) throw new Error('Quantity must be at least 1');
-      const [prodRows] = await conn.query(
-        'SELECT id, name, sku, stock, purchase_price, selling_price, discount_price FROM products WHERE id = ? FOR UPDATE',
+      const { rows: prodRows } = await client.query(
+        'SELECT id, name, sku, stock, purchase_price, selling_price, discount_price FROM public.products WHERE id = $1 FOR UPDATE',
         [Number(item.product_id)]
       );
       const product = prodRows[0];
@@ -2233,7 +2694,7 @@ app.post('/api/admin/pos/sale', auth, requireAdmin, async (req, res) => {
           : Number(product.discount_price || product.selling_price || 0);
       subtotal += unitPrice * qty;
       receiptItems.push({
-        product_id: product.id,
+        product_id: Number(product.id),
         name: product.name,
         sku: product.sku,
         quantity: qty,
@@ -2243,99 +2704,299 @@ app.post('/api/admin/pos/sale', auth, requireAdmin, async (req, res) => {
     }
 
     const discount = Math.max(0, Number(b.discount || 0));
-    const total = Math.max(0, subtotal - discount);
-    const saleNumber = `POS-${Date.now().toString().slice(-8)}`;
-    const paymentMethod = String(b.payment_method || 'Cash');
+    const total = Math.max(0, Number((subtotal - discount).toFixed(2)));
+    const rawPaid = forceFullPayment ? total : Math.max(0, Number(b.paid_amount ?? 0));
+    if (rawPaid > total + 0.01) {
+      throw new Error(`Paid amount (${rawPaid}) cannot exceed grand total (${total})`);
+    }
+    const paidAmount = Math.min(total, Number(rawPaid.toFixed(2)));
+    const remainingBalance = Math.max(0, Number((total - paidAmount).toFixed(2)));
+    const paymentStatus =
+      paidAmount >= total - 0.01 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Unpaid';
+    const saleNumber = `${prefix}-${Date.now().toString().slice(-8)}`;
+    const paymentMethod = String(b.payment_method || 'Cash').trim() || 'Cash';
+    const notes = String(b.notes || '').trim();
 
-    const [saleRes] = await conn.query(
-      `INSERT INTO sales (sale_number, customer_id, source, subtotal, discount, total, payment_method)
-       VALUES (?, ?, 'POS', ?, ?, ?, ?)`,
-      [saleNumber, customerId, subtotal, discount, total, paymentMethod]
+    const { rows: saleRes } = await client.query(
+      `INSERT INTO public.sales (
+        sale_number, customer_id, source, subtotal, discount, total,
+        paid_amount, payment_status, payment_method, notes
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       RETURNING id, created_at`,
+      [
+        saleNumber,
+        customerId,
+        source,
+        subtotal,
+        discount,
+        total,
+        paidAmount,
+        paymentStatus,
+        paymentMethod,
+        notes
+      ]
     );
-    const saleId = saleRes.insertId;
+    const saleId = Number(saleRes[0].id);
 
     for (const rItem of receiptItems) {
-      await conn.query(
-        'INSERT INTO sale_items (sale_id, product_id, quantity, price, purchase_cost) VALUES (?, ?, ?, ?, ?)',
+      await client.query(
+        'INSERT INTO public.sale_items (sale_id, product_id, quantity, price, purchase_cost) VALUES ($1, $2, $3, $4, $5)',
         [saleId, rItem.product_id, rItem.quantity, rItem.price, rItem.purchase_cost]
       );
-      await conn.query('UPDATE products SET stock = stock - ? WHERE id = ?', [
+      await client.query('UPDATE public.products SET stock = stock - $1 WHERE id = $2', [
         rItem.quantity,
         rItem.product_id
       ]);
-      await conn.query(
-        'INSERT INTO inventory_movements (product_id, type, quantity, reference, note) VALUES (?, ?, ?, ?, ?)',
+      await client.query(
+        'INSERT INTO public.inventory_movements (product_id, type, quantity, reference, note) VALUES ($1, $2, $3, $4, $5)',
         [
           rItem.product_id,
-          'POS_SALE',
+          movementType,
           -rItem.quantity,
           saleNumber,
-          customerName ? `Counter sale (${customerName})` : 'Counter POS sale'
+          customerName ? `${source} (${customerName})` : `${source} sale`
         ]
       );
     }
 
-    await conn.commit();
-    res.status(201).json({
+    const payments = [];
+    if (paidAmount > 0) {
+      const { rows: payRows } = await client.query(
+        `INSERT INTO public.payments (sale_id, customer_id, amount, method, status, reference, payment_date, notes)
+         VALUES ($1, $2, $3, $4, 'Paid', $5, NOW(), $6)
+         RETURNING *`,
+        [
+          saleId,
+          customerId,
+          paidAmount,
+          paymentMethod,
+          String(b.reference || saleNumber).trim(),
+          notes || `Initial payment for ${saleNumber}`
+        ]
+      );
+      payments.push({ ...payRows[0], id: Number(payRows[0].id), amount: Number(payRows[0].amount) });
+    }
+
+    return {
       id: saleId,
       sale_number: saleNumber,
+      customer_id: customerId,
       customer_name: customerName || 'Walk-in Customer',
       phone: customerPhone,
+      customer_phone: customerPhone,
+      customer_address: customerAddress,
+      source,
       payment_method: paymentMethod,
+      payment_status: paymentStatus,
       subtotal,
       discount,
       total,
+      paid_amount: paidAmount,
+      remaining_balance: remainingBalance,
+      notes,
       items: receiptItems,
-      created_at: new Date().toISOString()
+      payments,
+      created_at: saleRes[0].created_at || new Date().toISOString()
+    };
+  });
+}
+
+// Sales Management & POS (Point of Sale)
+app.get('/api/admin/sales', auth, requireAdmin, async (req, res) => {
+  try {
+    const conditions = [];
+    const params = [];
+
+    if (req.query.search) {
+      params.push(`%${String(req.query.search).trim()}%`);
+      const idx = params.length;
+      conditions.push(
+        `(s.sale_number ILIKE $${idx} OR COALESCE(c.name, '') ILIKE $${idx} OR COALESCE(c.phone, '') ILIKE $${idx} OR s.payment_method ILIKE $${idx})`
+      );
+    }
+    if (req.query.from) {
+      params.push(String(req.query.from));
+      conditions.push(`s.created_at::date >= $${params.length}::date`);
+    }
+    if (req.query.to) {
+      params.push(String(req.query.to));
+      conditions.push(`s.created_at::date <= $${params.length}::date`);
+    }
+    if (req.query.payment_status && req.query.payment_status !== 'All') {
+      params.push(String(req.query.payment_status));
+      conditions.push(`s.payment_status = $${params.length}`);
+    }
+    if (req.query.source && req.query.source !== 'All') {
+      params.push(String(req.query.source));
+      conditions.push(`s.source = $${params.length}`);
+    }
+
+    const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const { rows } = await query(
+      `SELECT s.*, c.name AS customer_name, c.phone AS customer_phone, c.address AS customer_address,
+              COUNT(si.id)::int AS item_count
+       FROM public.sales s
+       LEFT JOIN public.customers c ON c.id = s.customer_id
+       LEFT JOIN public.sale_items si ON si.sale_id = s.id
+       ${whereSql}
+       GROUP BY s.id, c.name, c.phone, c.address
+       ORDER BY s.id DESC
+       LIMIT 200`,
+      params
+    );
+    res.json(
+      rows.map((s) => {
+        const total = Number(s.total || 0);
+        const paidAmount = Number(s.paid_amount ?? total);
+        return {
+          ...s,
+          id: Number(s.id),
+          customer_id: s.customer_id ? Number(s.customer_id) : null,
+          subtotal: Number(s.subtotal || 0),
+          discount: Number(s.discount || 0),
+          total,
+          paid_amount: paidAmount,
+          remaining_balance: Math.max(0, Number((total - paidAmount).toFixed(2))),
+          payment_status: s.payment_status || (paidAmount >= total ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Unpaid'),
+          item_count: Number(s.item_count || 0)
+        };
+      })
+    );
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+app.get('/api/admin/sales/:id', auth, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  try {
+    const { rows: saleRows } = await query(
+      `SELECT s.*, c.name AS customer_name, c.phone AS customer_phone, c.address AS customer_address
+       FROM public.sales s
+       LEFT JOIN public.customers c ON c.id = s.customer_id
+       WHERE s.id = $1
+       LIMIT 1`,
+      [id]
+    );
+    if (!saleRows.length) return res.status(404).json({ message: 'Sale not found' });
+    const [{ rows: items }, { rows: payments }] = await Promise.all([
+      query(
+        `SELECT si.*, p.name, p.sku
+         FROM public.sale_items si
+         LEFT JOIN public.products p ON p.id = si.product_id
+         WHERE si.sale_id = $1
+         ORDER BY si.id ASC`,
+        [id]
+      ),
+      query(
+        `SELECT * FROM public.payments
+         WHERE sale_id = $1
+         ORDER BY COALESCE(payment_date, created_at) DESC, id DESC`,
+        [id]
+      )
+    ]);
+    const s = saleRows[0];
+    const total = Number(s.total || 0);
+    const paidAmount = Number(s.paid_amount ?? total);
+    res.json({
+      ...s,
+      id: Number(s.id),
+      customer_id: s.customer_id ? Number(s.customer_id) : null,
+      subtotal: Number(s.subtotal || 0),
+      discount: Number(s.discount || 0),
+      total,
+      paid_amount: paidAmount,
+      remaining_balance: Math.max(0, Number((total - paidAmount).toFixed(2))),
+      payment_status: s.payment_status || (paidAmount >= total ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Unpaid'),
+      items: items.map((i) => ({
+        ...i,
+        id: Number(i.id),
+        price: Number(i.price || 0),
+        quantity: Number(i.quantity || 0)
+      })),
+      payments: payments.map((p) => ({
+        ...p,
+        id: Number(p.id),
+        amount: Number(p.amount || 0)
+      }))
     });
   } catch (err) {
-    await conn.rollback();
+    res.status(500).json({ message: err.message });
+  }
+});
+
+app.post('/api/admin/sales', auth, requireAdmin, async (req, res) => {
+  try {
+    const invoice = await createSaleInvoice(req.body || {}, {
+      source: 'Invoice',
+      prefix: 'INV',
+      movementType: 'SALE_INVOICE',
+      forceFullPayment: false
+    });
+    res.status(201).json(invoice);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+app.post('/api/admin/pos/sale', auth, requireAdmin, async (req, res) => {
+  try {
+    const saleReceipt = await createSaleInvoice(req.body || {}, {
+      source: 'POS',
+      prefix: 'POS',
+      movementType: 'POS_SALE',
+      forceFullPayment: true
+    });
+    res.status(201).json(saleReceipt);
+  } catch (err) {
     res.status(409).json({ message: err.message });
-  } finally {
-    conn.release();
   }
 });
 
 // Inventory & Stock Movements
 app.get('/api/admin/inventory', auth, requireAdmin, async (_req, res) => {
-  const [prodRows] = await pool.query(
-    `SELECT p.id, p.name, p.sku, p.brand, p.category_id, c.name AS category,
-            p.purchase_price, p.selling_price, p.discount_price, p.stock, p.min_stock, p.images
-     FROM products p
-     LEFT JOIN categories c ON c.id = p.category_id
-     ORDER BY p.stock <= p.min_stock DESC, p.name ASC`
-  );
-  const products = prodRows.map(formatProduct);
+  try {
+    const { rows: prodRows } = await query(
+      `SELECT p.id, p.name, p.sku, p.brand, p.category_id, c.name AS category,
+              p.purchase_price, p.selling_price, p.discount_price, p.stock, p.min_stock, p.images
+       FROM public.products p
+       LEFT JOIN public.categories c ON c.id = p.category_id
+       ORDER BY (p.stock <= p.min_stock) DESC, p.name ASC`
+    );
+    const products = prodRows.map(formatProduct);
 
-  const [movements] = await pool.query(
-    `SELECT m.*, p.name AS product_name, p.sku AS product_sku
-     FROM inventory_movements m
-     LEFT JOIN products p ON p.id = m.product_id
-     ORDER BY m.id DESC
-     LIMIT 100`
-  );
+    const { rows: movements } = await query(
+      `SELECT m.*, p.name AS product_name, p.sku AS product_sku
+       FROM public.inventory_movements m
+       LEFT JOIN public.products p ON p.id = m.product_id
+       ORDER BY m.id DESC
+       LIMIT 100`
+    );
 
-  const summary = products.reduce(
-    (acc, p) => {
-      acc.totalSkus += 1;
-      acc.totalUnits += p.stock;
-      if (p.stock <= 0) acc.outOfStockCount += 1;
-      else if (p.stock <= p.min_stock) acc.lowStockCount += 1;
-      acc.stockCostValue += p.stock * p.purchase_price;
-      acc.stockRetailValue += p.stock * (p.discount_price || p.selling_price);
-      return acc;
-    },
-    {
-      totalSkus: 0,
-      totalUnits: 0,
-      lowStockCount: 0,
-      outOfStockCount: 0,
-      stockCostValue: 0,
-      stockRetailValue: 0
-    }
-  );
+    const summary = products.reduce(
+      (acc, p) => {
+        acc.totalSkus += 1;
+        acc.totalUnits += p.stock;
+        if (p.stock <= 0) acc.outOfStockCount += 1;
+        else if (p.stock <= p.min_stock) acc.lowStockCount += 1;
+        acc.stockCostValue += p.stock * p.purchase_price;
+        acc.stockRetailValue += p.stock * (p.discount_price || p.selling_price);
+        return acc;
+      },
+      {
+        totalSkus: 0,
+        totalUnits: 0,
+        lowStockCount: 0,
+        outOfStockCount: 0,
+        stockCostValue: 0,
+        stockRetailValue: 0
+      }
+    );
 
-  res.json({ products, movements, summary });
+    res.json({ products, movements, summary });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.post('/api/admin/inventory/adjust', auth, requireAdmin, async (req, res) => {
@@ -2352,159 +3013,211 @@ app.post('/api/admin/inventory/adjust', auth, requireAdmin, async (req, res) => 
   const isInbound = type === 'STOCK_IN' || type === 'RETURN';
   const delta = isInbound ? qty : -qty;
 
-  const conn = await pool.getConnection();
   try {
-    await conn.beginTransaction();
-    const [rows] = await conn.query('SELECT id, name, stock FROM products WHERE id = ? FOR UPDATE', [
-      productId
-    ]);
-    const product = rows[0];
-    if (!product) throw new Error('Product not found');
-    const newStock = Number(product.stock) + delta;
-    if (newStock < 0) {
-      throw new Error(`Cannot reduce below 0 (current stock: ${product.stock})`);
-    }
-    await conn.query('UPDATE products SET stock = ? WHERE id = ?', [newStock, productId]);
-    await conn.query(
-      'INSERT INTO inventory_movements (product_id, type, quantity, reference, note) VALUES (?, ?, ?, ?, ?)',
-      [productId, type, delta, `ADJ-${Date.now().toString().slice(-6)}`, note || type]
-    );
-    await conn.commit();
+    const newStock = await withTransaction(async (client) => {
+      const { rows } = await client.query(
+        'SELECT id, name, stock FROM public.products WHERE id = $1 FOR UPDATE',
+        [productId]
+      );
+      const product = rows[0];
+      if (!product) throw new Error('Product not found');
+      const nextStock = Number(product.stock) + delta;
+      if (nextStock < 0) {
+        throw new Error(`Cannot reduce below 0 (current stock: ${product.stock})`);
+      }
+      await client.query('UPDATE public.products SET stock = $1 WHERE id = $2', [nextStock, productId]);
+      await client.query(
+        'INSERT INTO public.inventory_movements (product_id, type, quantity, reference, note) VALUES ($1, $2, $3, $4, $5)',
+        [productId, type, delta, `ADJ-${Date.now().toString().slice(-6)}`, note || type]
+      );
+      return nextStock;
+    });
     res.json({ message: 'Stock updated', stock: newStock });
   } catch (err) {
-    await conn.rollback();
     res.status(400).json({ message: err.message });
-  } finally {
-    conn.release();
   }
 });
 
 // Expenses
 app.get('/api/admin/expenses', auth, requireAdmin, async (_req, res) => {
-  const [rows] = await pool.query('SELECT * FROM expenses ORDER BY id DESC');
-  res.json(rows.map((e) => ({ ...e, amount: Number(e.amount || 0) })));
+  try {
+    const { rows } = await query('SELECT * FROM public.expenses ORDER BY id DESC');
+    res.json(rows.map((e) => ({ ...e, id: Number(e.id), amount: Number(e.amount || 0) })));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.post('/api/admin/expenses', auth, requireAdmin, async (req, res) => {
   const b = req.body || {};
-  const [r] = await pool.query(
-    'INSERT INTO expenses (title, category, amount, date, notes) VALUES (?, ?, ?, ?, ?)',
-    [b.title, b.category || '', Number(b.amount || 0), b.date || new Date().toISOString().slice(0, 10), b.notes || '']
-  );
-  res.status(201).json({ id: r.insertId });
+  try {
+    const { rows } = await query(
+      'INSERT INTO public.expenses (title, category, amount, date, notes) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+      [
+        b.title,
+        b.category || '',
+        Number(b.amount || 0),
+        b.date || new Date().toISOString().slice(0, 10),
+        b.notes || ''
+      ]
+    );
+    res.status(201).json({ id: Number(rows[0].id) });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.delete('/api/admin/expenses/:id', auth, requireAdmin, async (req, res) => {
-  await pool.query('DELETE FROM expenses WHERE id = ?', [Number(req.params.id)]);
-  res.json({ message: 'Expense deleted' });
+  try {
+    await query('DELETE FROM public.expenses WHERE id = $1', [Number(req.params.id)]);
+    res.json({ message: 'Expense deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 // Purchases & Suppliers
 app.post('/api/admin/purchases', auth, requireAdmin, async (req, res) => {
   const b = req.body || {};
   const items = Array.isArray(b.items) ? b.items : [];
-  if (!items.length) return res.status(400).json({ message: 'Add at least one product to the purchase' });
-  const conn = await pool.getConnection();
+  if (!items.length) {
+    return res.status(400).json({ message: 'Add at least one product to the purchase' });
+  }
   try {
-    await conn.beginTransaction();
-    const subtotal = items.reduce((s, i) => s + Number(i.quantity || 0) * Number(i.cost || 0), 0);
-    const total = Number(b.total ?? subtotal);
-    const paid = Number(b.paid ?? total);
-    const [r] = await conn.query(
-      'INSERT INTO purchases (supplier_id, invoice_number, status, subtotal, total, paid) VALUES (?, ?, ?, ?, ?, ?)',
-      [
-        b.supplier_id ? Number(b.supplier_id) : null,
-        b.invoice_number || `PO-${Date.now().toString().slice(-6)}`,
-        b.status || 'Received',
-        subtotal,
-        total,
-        paid
-      ]
-    );
-    const purchaseId = r.insertId;
-    if ((b.status || 'Received') === 'Received') {
-      for (const i of items) {
-        const qty = Number(i.quantity || 0);
-        const cost = Number(i.cost || 0);
-        await conn.query(
-          'INSERT INTO purchase_items (purchase_id, product_id, quantity, cost) VALUES (?, ?, ?, ?)',
-          [purchaseId, Number(i.product_id), qty, cost]
-        );
-        await conn.query('UPDATE products SET stock = stock + ?, purchase_price = ? WHERE id = ?', [
-          qty,
-          cost,
-          Number(i.product_id)
-        ]);
-        await conn.query(
-          'INSERT INTO inventory_movements (product_id, type, quantity, reference, note) VALUES (?, ?, ?, ?, ?)',
-          [Number(i.product_id), 'PURCHASE', qty, b.invoice_number || `PO-${purchaseId}`, 'Supplier purchase received']
-        );
+    const purchaseId = await withTransaction(async (client) => {
+      const subtotal = items.reduce((s, i) => s + Number(i.quantity || 0) * Number(i.cost || 0), 0);
+      const total = Number(b.total ?? subtotal);
+      const paid = Number(b.paid ?? total);
+      const { rows } = await client.query(
+        'INSERT INTO public.purchases (supplier_id, invoice_number, status, subtotal, total, paid) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id',
+        [
+          b.supplier_id ? Number(b.supplier_id) : null,
+          b.invoice_number || `PO-${Date.now().toString().slice(-6)}`,
+          b.status || 'Received',
+          subtotal,
+          total,
+          paid
+        ]
+      );
+      const pid = Number(rows[0].id);
+      if ((b.status || 'Received') === 'Received') {
+        for (const i of items) {
+          const qty = Number(i.quantity || 0);
+          const cost = Number(i.cost || 0);
+          await client.query(
+            'INSERT INTO public.purchase_items (purchase_id, product_id, quantity, cost) VALUES ($1, $2, $3, $4)',
+            [pid, Number(i.product_id), qty, cost]
+          );
+          await client.query(
+            'UPDATE public.products SET stock = stock + $1, purchase_price = $2 WHERE id = $3',
+            [qty, cost, Number(i.product_id)]
+          );
+          await client.query(
+            'INSERT INTO public.inventory_movements (product_id, type, quantity, reference, note) VALUES ($1, $2, $3, $4, $5)',
+            [
+              Number(i.product_id),
+              'PURCHASE',
+              qty,
+              b.invoice_number || `PO-${pid}`,
+              'Supplier purchase received'
+            ]
+          );
+        }
+        if (b.supplier_id && total - paid !== 0) {
+          await client.query('UPDATE public.suppliers SET balance = balance + $1 WHERE id = $2', [
+            total - paid,
+            Number(b.supplier_id)
+          ]);
+        }
       }
-      if (b.supplier_id && total - paid !== 0) {
-        await conn.query('UPDATE suppliers SET balance = balance + ? WHERE id = ?', [
-          total - paid,
-          Number(b.supplier_id)
-        ]);
-      }
-    }
-    await conn.commit();
+      return pid;
+    });
     res.status(201).json({ id: purchaseId, message: 'Purchase recorded and stock increased!' });
   } catch (err) {
-    await conn.rollback();
     res.status(400).json({ message: err.message });
-  } finally {
-    conn.release();
   }
 });
 
 app.get('/api/admin/purchases', auth, requireAdmin, async (_req, res) => {
-  const [rows] = await pool.query(
-    `SELECT p.*, s.name AS supplier_name, COUNT(pi.id) AS item_count
-     FROM purchases p
-     LEFT JOIN suppliers s ON s.id = p.supplier_id
-     LEFT JOIN purchase_items pi ON pi.purchase_id = p.id
-     GROUP BY p.id
-     ORDER BY p.id DESC`
-  );
-  res.json(
-    rows.map((p) => ({
-      ...p,
-      subtotal: Number(p.subtotal || 0),
-      total: Number(p.total || 0),
-      paid: Number(p.paid || 0),
-      item_count: Number(p.item_count || 0)
-    }))
-  );
+  try {
+    const { rows } = await query(
+      `SELECT p.*, s.name AS supplier_name, COUNT(pi.id)::int AS item_count
+       FROM public.purchases p
+       LEFT JOIN public.suppliers s ON s.id = p.supplier_id
+       LEFT JOIN public.purchase_items pi ON pi.purchase_id = p.id
+       GROUP BY p.id, s.name
+       ORDER BY p.id DESC`
+    );
+    res.json(
+      rows.map((p) => ({
+        ...p,
+        id: Number(p.id),
+        subtotal: Number(p.subtotal || 0),
+        total: Number(p.total || 0),
+        paid: Number(p.paid || 0),
+        item_count: Number(p.item_count || 0)
+      }))
+    );
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.get('/api/admin/suppliers', auth, requireAdmin, async (_req, res) => {
-  const [rows] = await pool.query('SELECT * FROM suppliers ORDER BY name');
-  res.json(rows.map((s) => ({ ...s, balance: Number(s.balance || 0) })));
+  try {
+    const { rows } = await query('SELECT * FROM public.suppliers ORDER BY name');
+    res.json(rows.map((s) => ({ ...s, id: Number(s.id), balance: Number(s.balance || 0) })));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.post('/api/admin/suppliers', auth, requireAdmin, async (req, res) => {
   const b = req.body || {};
-  if (!String(b.name || '').trim()) return res.status(400).json({ message: 'Supplier name is required' });
-  const [r] = await pool.query(
-    'INSERT INTO suppliers (name, phone, email, address, balance) VALUES (?, ?, ?, ?, ?)',
-    [String(b.name).trim(), b.phone || '', b.email || '', b.address || '', Number(b.balance || 0)]
-  );
-  res.status(201).json({ id: r.insertId, message: 'Supplier added' });
+  if (!String(b.name || '').trim()) {
+    return res.status(400).json({ message: 'Supplier name is required' });
+  }
+  try {
+    const { rows } = await query(
+      'INSERT INTO public.suppliers (name, phone, email, address, balance) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+      [String(b.name).trim(), b.phone || '', b.email || '', b.address || '', Number(b.balance || 0)]
+    );
+    res.status(201).json({ id: Number(rows[0].id), message: 'Supplier added' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.put('/api/admin/suppliers/:id', auth, requireAdmin, async (req, res) => {
   const b = req.body || {};
-  if (!String(b.name || '').trim()) return res.status(400).json({ message: 'Supplier name is required' });
-  await pool.query(
-    'UPDATE suppliers SET name = ?, phone = ?, email = ?, address = ?, balance = ? WHERE id = ?',
-    [String(b.name).trim(), b.phone || '', b.email || '', b.address || '', Number(b.balance || 0), Number(req.params.id)]
-  );
-  res.json({ message: 'Supplier updated' });
+  if (!String(b.name || '').trim()) {
+    return res.status(400).json({ message: 'Supplier name is required' });
+  }
+  try {
+    await query(
+      'UPDATE public.suppliers SET name = $1, phone = $2, email = $3, address = $4, balance = $5 WHERE id = $6',
+      [
+        String(b.name).trim(),
+        b.phone || '',
+        b.email || '',
+        b.address || '',
+        Number(b.balance || 0),
+        Number(req.params.id)
+      ]
+    );
+    res.json({ message: 'Supplier updated' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 app.delete('/api/admin/suppliers/:id', auth, requireAdmin, async (req, res) => {
-  await pool.query('DELETE FROM suppliers WHERE id = ?', [Number(req.params.id)]);
-  res.json({ message: 'Supplier deleted' });
+  try {
+    await query('DELETE FROM public.suppliers WHERE id = $1', [Number(req.params.id)]);
+    res.json({ message: 'Supplier deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 // Database Backup & Disaster Recovery Restore
@@ -2516,6 +3229,8 @@ const BACKUP_TABLES = [
   'customers',
   'orders',
   'order_items',
+  'sales',
+  'sale_items',
   'payments',
   'inventory_movements',
   'suppliers',
@@ -2527,25 +3242,32 @@ const BACKUP_TABLES = [
   'project_categories',
   'completed_projects',
   'expenses',
-  'sales',
-  'sale_items',
   'monthly_reports',
   'settings',
   'activity_logs'
 ];
 
+const escapePgLiteral = (val) => {
+  if (val === null || val === undefined) return 'NULL';
+  if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
+  if (val instanceof Date) return `'${val.toISOString().replace(/'/g, "''")}'`;
+  if (typeof val === 'object') return `'${JSON.stringify(val).replace(/'/g, "''")}'`;
+  return `'${String(val).replace(/'/g, "''")}'`;
+};
+
 async function buildDatabaseBackup() {
   const tables = {};
   const counts = {};
   for (const table of BACKUP_TABLES) {
-    const [rows] = await pool.query(`SELECT * FROM \`${table}\``);
+    const { rows } = await query(`SELECT * FROM public."${table}"`);
     tables[table] = rows;
     counts[table] = rows.length;
   }
   return {
     app: 'salman-solar-electronics',
-    version: 1,
-    database: dbConfig.database,
+    version: 2,
+    database: 'supabase-postgresql',
     created_at: new Date().toISOString(),
     counts,
     tables
@@ -2555,114 +3277,116 @@ async function buildDatabaseBackup() {
 async function buildSqlBackup() {
   const snapshot = await buildDatabaseBackup();
   const lines = [
-    `-- Salman Solar & Electronics MySQL Backup`,
+    `-- Salman Solar & Electronics PostgreSQL (Supabase) Backup`,
     `-- Created: ${snapshot.created_at}`,
-    `CREATE DATABASE IF NOT EXISTS \`${dbConfig.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`,
-    `USE \`${dbConfig.database}\`;`,
-    `SET FOREIGN_KEY_CHECKS = 0;`,
+    `BEGIN;`,
     ``
   ];
+  for (const table of [...BACKUP_TABLES].reverse()) {
+    lines.push(`TRUNCATE TABLE public."${table}" RESTART IDENTITY CASCADE;`);
+  }
+  lines.push('');
+
   for (const table of BACKUP_TABLES) {
     const rows = snapshot.tables[table] || [];
-    lines.push(`TRUNCATE TABLE \`${table}\`;`);
     if (!rows.length) continue;
     const cols = Object.keys(rows[0]);
-    const colList = cols.map((c) => `\`${c}\``).join(', ');
+    const colList = cols.map((c) => `"${c}"`).join(', ');
     for (const row of rows) {
-      const vals = cols.map((c) => {
-        const val = row[c];
-        if (val instanceof Date) return mysql.escape(val.toISOString().slice(0, 19).replace('T', ' '));
-        return mysql.escape(val);
-      });
-      lines.push(`INSERT INTO \`${table}\` (${colList}) VALUES (${vals.join(', ')});`);
+      const vals = cols.map((c) => escapePgLiteral(row[c]));
+      lines.push(`INSERT INTO public."${table}" (${colList}) VALUES (${vals.join(', ')});`);
+    }
+    if (cols.includes('id')) {
+      lines.push(
+        `SELECT setval(pg_get_serial_sequence('public."${table}"', 'id'), COALESCE((SELECT MAX(id) FROM public."${table}"), 1), (SELECT COUNT(*) > 0 FROM public."${table}"));`
+      );
     }
     lines.push('');
   }
-  lines.push('SET FOREIGN_KEY_CHECKS = 1;');
+  lines.push('COMMIT;');
   return lines.join('\n');
 }
 
 async function restoreDatabaseFromSnapshot(snapshot) {
-  if (!snapshot || typeof snapshot !== 'object' || !snapshot.tables || typeof snapshot.tables !== 'object') {
+  if (
+    !snapshot ||
+    typeof snapshot !== 'object' ||
+    !snapshot.tables ||
+    typeof snapshot.tables !== 'object'
+  ) {
     throw new Error('Invalid backup file format. Expected a Salman Solar JSON backup.');
   }
 
-  // Rebuilds database & tables if the database was completely dropped or destroyed
   await ensureSchemaTables();
 
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-    await conn.query('SET FOREIGN_KEY_CHECKS = 0');
-
-    const [colMeta] = await conn.query(
-      `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
-       FROM INFORMATION_SCHEMA.COLUMNS
-       WHERE TABLE_SCHEMA = ?`,
-      [dbConfig.database]
+  const restoredCounts = await withTransaction(async (client) => {
+    const { rows: colMeta } = await client.query(
+      `SELECT table_name, column_name, data_type
+       FROM information_schema.columns
+       WHERE table_schema = 'public'`
     );
 
     const validColsByTable = {};
     for (const col of colMeta) {
-      if (!validColsByTable[col.TABLE_NAME]) validColsByTable[col.TABLE_NAME] = new Map();
-      validColsByTable[col.TABLE_NAME].set(col.COLUMN_NAME, col.DATA_TYPE);
+      if (!validColsByTable[col.table_name]) validColsByTable[col.table_name] = new Map();
+      validColsByTable[col.table_name].set(col.column_name, col.data_type);
     }
 
     for (const table of [...BACKUP_TABLES].reverse()) {
       if (validColsByTable[table]) {
-        await conn.query(`DELETE FROM \`${table}\``);
+        await client.query(`DELETE FROM public."${table}"`);
       }
     }
 
-    const restoredCounts = {};
+    const counts = {};
     for (const table of BACKUP_TABLES) {
       const rows = Array.isArray(snapshot.tables[table]) ? snapshot.tables[table] : [];
       const colTypes = validColsByTable[table];
       if (!colTypes || !rows.length) {
-        restoredCounts[table] = 0;
+        counts[table] = 0;
         continue;
       }
 
       const cols = Object.keys(rows[0]).filter((c) => colTypes.has(c));
       if (!cols.length) {
-        restoredCounts[table] = 0;
+        counts[table] = 0;
         continue;
       }
 
-      const colSql = cols.map((c) => `\`${c}\``).join(', ');
-      const placeholders = cols.map(() => '?').join(', ');
-      const insertSql = `INSERT INTO \`${table}\` (${colSql}) VALUES (${placeholders})`;
+      const colSql = cols.map((c) => `"${c}"`).join(', ');
+      const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(', ');
+      const insertSql = `INSERT INTO public."${table}" (${colSql}) VALUES (${placeholders})`;
 
       for (const row of rows) {
         const values = cols.map((c) => {
           const val = row[c];
           if (val === undefined || val === null) return null;
           const dataType = colTypes.get(c);
-          if ((dataType === 'timestamp' || dataType === 'datetime') && typeof val === 'string' && val.includes('T')) {
-            return val.slice(0, 19).replace('T', ' ');
+          if (dataType === 'boolean') {
+            return Boolean(Number(val) === 1 || val === true || val === 'true');
+          }
+          if (dataType === 'jsonb' || dataType === 'json') {
+            if (typeof val === 'string') return val;
+            return JSON.stringify(val);
           }
           return val;
         });
-        await conn.query(insertSql, values);
+        await client.query(insertSql, values);
       }
-      restoredCounts[table] = rows.length;
+
+      if (colTypes.has('id') && table !== 'roles') {
+        await client.query(
+          `SELECT setval(pg_get_serial_sequence('public."${table}"', 'id'), COALESCE((SELECT MAX(id) FROM public."${table}"), 1), (SELECT COUNT(*) > 0 FROM public."${table}"))`
+        );
+      }
+      counts[table] = rows.length;
     }
 
-    await conn.query('SET FOREIGN_KEY_CHECKS = 1');
-    await conn.commit();
+    return counts;
+  });
 
-    // Ensure Super Admin exists if backup had no users
-    await initDatabase();
-    return restoredCounts;
-  } catch (err) {
-    try {
-      await conn.query('SET FOREIGN_KEY_CHECKS = 1');
-    } catch {}
-    await conn.rollback();
-    throw err;
-  } finally {
-    conn.release();
-  }
+  await initDatabase();
+  return restoredCounts;
 }
 
 const BACKUP_CONFIG_FILE = path.resolve('server/backup-config.json');
@@ -2681,14 +3405,20 @@ function getConfiguredDrives() {
 async function getBackupDir() {
   let configured = '';
   try {
-    const [rows] = await pool.query("SELECT `value` FROM settings WHERE `key` = 'backup_dir' LIMIT 1");
+    const { rows } = await query(
+      `SELECT "value" FROM public.settings WHERE "key" = 'backup_dir' LIMIT 1`
+    );
     configured = String(rows[0]?.value || '').trim();
-  } catch {}
+  } catch {
+    // ignore
+  }
   if (!configured && fs.existsSync(BACKUP_CONFIG_FILE)) {
     try {
       const cfg = JSON.parse(fs.readFileSync(BACKUP_CONFIG_FILE, 'utf8'));
       configured = String(cfg.backup_dir || '').trim();
-    } catch {}
+    } catch {
+      // ignore
+    }
   }
   const target = configured ? path.resolve(configured) : path.resolve('server/backups');
   fs.mkdirSync(target, { recursive: true });
@@ -2715,8 +3445,10 @@ app.put('/api/admin/backup/config', auth, requireAdmin, async (req, res) => {
     fs.mkdirSync(target, { recursive: true });
     fs.accessSync(target, fs.constants.W_OK);
 
-    await pool.query(
-      "INSERT INTO settings (`key`, `value`) VALUES ('backup_dir', ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)",
+    await query(
+      `INSERT INTO public.settings ("key", "value")
+       VALUES ('backup_dir', $1)
+       ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value"`,
       [raw ? target : '']
     );
     fs.writeFileSync(
@@ -2833,27 +3565,42 @@ app.delete('/api/admin/backup/local/:filename', auth, requireAdmin, async (req, 
   }
 });
 
-app.post('/api/admin/backup/restore', auth, requireAdmin, express.json({ limit: '50mb' }), async (req, res) => {
-  try {
-    let snapshot = req.body?.backup;
-    if (!snapshot && req.body?.filename) {
-      const dir = await getBackupDir();
-      const safeName = path.basename(String(req.body.filename));
-      const fullPath = path.join(dir, safeName);
-      if (!fs.existsSync(fullPath)) {
-        return res.status(404).json({ message: 'Selected backup snapshot not found in SSD folder' });
+app.post(
+  '/api/admin/backup/restore',
+  auth,
+  requireAdmin,
+  express.json({ limit: '50mb' }),
+  async (req, res) => {
+    try {
+      let snapshot = req.body?.backup;
+      if (!snapshot && req.body?.filename) {
+        const dir = await getBackupDir();
+        const safeName = path.basename(String(req.body.filename));
+        const fullPath = path.join(dir, safeName);
+        if (!fs.existsSync(fullPath)) {
+          return res.status(404).json({ message: 'Selected backup snapshot not found in SSD folder' });
+        }
+        snapshot = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
       }
-      snapshot = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+      const restoredCounts = await restoreDatabaseFromSnapshot(snapshot);
+      res.json({
+        message: 'Database successfully restored from backup!',
+        restoredCounts
+      });
+    } catch (err) {
+      res.status(400).json({ message: err.message || 'Restore failed' });
     }
-    const restoredCounts = await restoreDatabaseFromSnapshot(snapshot);
-    res.json({
-      message: 'Database successfully restored from backup!',
-      restoredCounts
-    });
-  } catch (err) {
-    res.status(400).json({ message: err.message || 'Restore failed' });
   }
-});
+);
+
+// Serve built React frontend in production (Hostinger Node.js hosting)
+const distDir = path.resolve('dist');
+if (fs.existsSync(path.join(distDir, 'index.html'))) {
+  app.use(express.static(distDir));
+  app.get(/^(?!\/api(?:\/|$)|\/uploads(?:\/|$)).*/, (_req, res) => {
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
 
 // Safe global error handler (never leak internal stack traces)
 app.use((err, _req, res, _next) => {
@@ -2864,10 +3611,10 @@ app.use((err, _req, res, _next) => {
 initDatabase()
   .then(() => {
     app.listen(port, () =>
-      console.log(`Salman Solar API running at http://localhost:${port} (MySQL: ${dbConfig.database})`)
+      console.log(`Salman Solar API running at http://localhost:${port} (Supabase PostgreSQL)`)
     );
   })
   .catch((err) => {
-    console.error('Failed to connect to MySQL or initialize database:', err);
+    console.error('Failed to connect to Supabase PostgreSQL or initialize database:', err);
     process.exit(1);
   });

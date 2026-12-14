@@ -51,6 +51,7 @@ import {
   Upload,
   Users,
   Video,
+  Wallet,
   Wrench,
   X,
   Zap
@@ -198,10 +199,13 @@ const api = async (url: string, options?: RequestInit) => {
   return res.json();
 };
 
-const uploadMediaFiles = async (files: FileList | File[]) => {
+const uploadMediaFiles = async (files: FileList | File[], folder = 'media') => {
   const formData = new FormData();
   Array.from(files).forEach((file) => formData.append('files', file));
-  const data = await api('/api/uploads', { method: 'POST', body: formData });
+  const data = await api(`/api/uploads?folder=${encodeURIComponent(folder)}`, {
+    method: 'POST',
+    body: formData
+  });
   return (data.files || []) as Array<{ url: string; name: string; type: 'image' | 'video' }>;
 };
 
@@ -2200,9 +2204,16 @@ function Admin({
     onDataChange();
   };
 
-  const logout = () => {
+  const logout = async () => {
+    const token = localStorage.getItem('admin_token');
     localStorage.removeItem('admin_token');
     localStorage.removeItem('admin_user');
+    if (token) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      }).catch(() => {});
+    }
     nav('/admin/login');
   };
 
@@ -2212,6 +2223,8 @@ function Admin({
     ['Projects', Briefcase],
     ['Installations', Zap],
     ['POS', CreditCard],
+    ['Sales', FileSpreadsheet],
+    ['Payments', Wallet],
     ['Inventory', Box],
     ['Orders', ReceiptText],
     ['Customers', Users],
@@ -2322,6 +2335,17 @@ function Admin({
             settings={settings}
             refresh={refreshAll}
           />
+        )}
+        {isAdmin && tab === 'Sales' && (
+          <AdminSales
+            products={products}
+            settings={settings}
+            refresh={refreshAll}
+            onNotify={notifyAdmin}
+          />
+        )}
+        {isAdmin && tab === 'Payments' && (
+          <AdminPayments onNotify={notifyAdmin} />
         )}
         {isAdmin && tab === 'Inventory' && (
           <AdminInventory categories={categories} refreshCatalog={refreshAll} onNotify={notifyAdmin} />
@@ -3077,7 +3101,7 @@ function AdminProducts({
     setUploadingImage(true);
     setProdError('');
     try {
-      const uploaded = await uploadMediaFiles(files);
+      const uploaded = await uploadMediaFiles(files, 'products');
       if (uploaded[0]?.url) {
         setImages((prev) => {
           const slots = [prev[0] || '', prev[1] || '', prev[2] || ''];
@@ -3099,7 +3123,7 @@ function AdminProducts({
     setUploadingImage(true);
     setProdError('');
     try {
-      const uploaded = await uploadMediaFiles(files);
+      const uploaded = await uploadMediaFiles(files, 'products');
       setImages((prev) => [...prev, ...uploaded.map((f) => f.url)].filter(Boolean).slice(0, 3));
     } catch (err: any) {
       setProdError(err.message || 'Image upload failed');
@@ -3115,7 +3139,7 @@ function AdminProducts({
     setUploadingVideo(true);
     setProdError('');
     try {
-      const uploaded = await uploadMediaFiles(files);
+      const uploaded = await uploadMediaFiles(files, 'products');
       setVideos((prev) => [...prev, ...uploaded.map((f) => f.url)]);
     } catch (err: any) {
       setProdError(err.message || 'Video upload failed');
@@ -3248,7 +3272,7 @@ function AdminProducts({
     setCatUploadingImg(true);
     setCatError('');
     try {
-      const uploaded = await uploadMediaFiles(files);
+      const uploaded = await uploadMediaFiles(files, 'categories');
       if (uploaded[0]?.url) setCatImageUrl(uploaded[0].url);
     } catch (err: any) {
       setCatError(err.message || 'Category image upload failed');
@@ -4070,7 +4094,7 @@ function MediaAttachments({
     setUploadingImage(true);
     onError('');
     try {
-      const uploaded = await uploadMediaFiles(files);
+      const uploaded = await uploadMediaFiles(files, 'projects');
       setImages((prev) => [...prev, ...uploaded.map((f) => f.url)]);
     } catch (err: any) {
       onError(err.message || 'Image upload failed');
@@ -4086,7 +4110,7 @@ function MediaAttachments({
     setUploadingVideo(true);
     onError('');
     try {
-      const uploaded = await uploadMediaFiles(files);
+      const uploaded = await uploadMediaFiles(files, 'projects');
       setVideos((prev) => [...prev, ...uploaded.map((f) => f.url)]);
     } catch (err: any) {
       onError(err.message || 'Video upload failed');
@@ -4779,7 +4803,7 @@ function AdminInstallations({ onNotify }: { onNotify?: AdminNotify }) {
     setUploading(true);
     setError('');
     try {
-      const uploaded = await uploadMediaFiles(files);
+      const uploaded = await uploadMediaFiles(files, 'installations');
       if (uploaded[0]?.url) setImageUrl(uploaded[0].url);
     } catch (err: any) {
       setError(err.message || 'Upload failed');
@@ -5472,6 +5496,977 @@ function AdminOrders({ onNotify }: { onNotify?: AdminNotify }) {
   );
 }
 
+function AdminSales({
+  products,
+  settings,
+  refresh,
+  onNotify
+}: {
+  products: Product[];
+  settings: SiteSettings;
+  refresh: () => Promise<void>;
+  onNotify?: AdminNotify;
+}) {
+  const [view, setView] = useState<'create' | 'history'>('create');
+  const [customers, setCustomers] = useState<any[]>([]);
+  const [sales, setSales] = useState<any[]>([]);
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
+  const [walkinName, setWalkinName] = useState('');
+  const [walkinPhone, setWalkinPhone] = useState('');
+  const [selectedProductId, setSelectedProductId] = useState<string>('');
+  const [productQty, setProductQty] = useState<number>(1);
+  const [items, setItems] = useState<
+    Array<{ product_id: number; name: string; sku: string; stock: number; price: number; quantity: number }>
+  >([]);
+  const [discount, setDiscount] = useState<string>('0');
+  const [paidAmount, setPaidAmount] = useState<string>('');
+  const [paymentMethod, setPaymentMethod] = useState<string>('Cash');
+  const [reference, setReference] = useState<string>('');
+  const [notes, setNotes] = useState<string>('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const [invoice, setInvoice] = useState<any>(null);
+
+  const [search, setSearch] = useState('');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [statusFilter, setStatusFilter] = useState('All');
+
+  const loadSales = useCallback(async () => {
+    const params = new URLSearchParams();
+    if (search.trim()) params.set('search', search.trim());
+    if (fromDate) params.set('from', fromDate);
+    if (toDate) params.set('to', toDate);
+    if (statusFilter !== 'All') params.set('payment_status', statusFilter);
+    const qs = params.toString();
+    const list = await api(`/api/admin/sales${qs ? `?${qs}` : ''}`).catch(() => []);
+    setSales(list || []);
+  }, [search, fromDate, toDate, statusFilter]);
+
+  useEffect(() => {
+    api('/api/admin/customers')
+      .then((c) => setCustomers(c || []))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    loadSales();
+  }, [loadSales]);
+
+  const subtotal = items.reduce((s, i) => s + i.price * i.quantity, 0);
+  const discountVal = Math.max(0, Number(discount || 0));
+  const grandTotal = Math.max(0, Number((subtotal - discountVal).toFixed(2)));
+  const paidVal =
+    paidAmount.trim() === ''
+      ? grandTotal
+      : Math.max(0, Math.min(grandTotal, Number(paidAmount || 0)));
+  const remainingVal = Math.max(0, Number((grandTotal - paidVal).toFixed(2)));
+
+  const addProductItem = () => {
+    const pid = Number(selectedProductId);
+    const p = products.find((x) => x.id === pid);
+    if (!p) return;
+    if (p.stock < 1) {
+      setError(`${p.name} is out of stock.`);
+      return;
+    }
+    setError('');
+    const qty = Math.max(1, Math.min(Number(productQty || 1), p.stock));
+    const unitPrice = Number(p.discount_price || p.selling_price || 0);
+    setItems((prev) => {
+      const existing = prev.find((i) => i.product_id === p.id);
+      if (existing) {
+        return prev.map((i) =>
+          i.product_id === p.id
+            ? { ...i, quantity: Math.min(i.quantity + qty, p.stock) }
+            : i
+        );
+      }
+      return [
+        ...prev,
+        {
+          product_id: p.id,
+          name: p.name,
+          sku: p.sku || '',
+          stock: p.stock,
+          price: unitPrice,
+          quantity: qty
+        }
+      ];
+    });
+    setSelectedProductId('');
+    setProductQty(1);
+  };
+
+  const updateItemQty = (productId: number, qty: number) => {
+    setItems((prev) =>
+      prev.map((i) =>
+        i.product_id === productId
+          ? { ...i, quantity: Math.max(1, Math.min(qty || 1, i.stock)) }
+          : i
+      )
+    );
+  };
+
+  const updateItemPrice = (productId: number, price: number) => {
+    setItems((prev) =>
+      prev.map((i) => (i.product_id === productId ? { ...i, price: Math.max(0, price || 0) } : i))
+    );
+  };
+
+  const removeItem = (productId: number) => {
+    setItems((prev) => prev.filter((i) => i.product_id !== productId));
+  };
+
+  const createInvoice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!items.length) {
+      setError('Add at least one product to create a sales invoice.');
+      return;
+    }
+    if (paidAmount.trim() !== '' && Number(paidAmount) > grandTotal) {
+      setError('Initial paid amount cannot exceed the grand total.');
+      return;
+    }
+    setSubmitting(true);
+    setError('');
+    try {
+      const created = await api('/api/admin/sales', {
+        method: 'POST',
+        body: JSON.stringify({
+          customer_id: selectedCustomerId ? Number(selectedCustomerId) : null,
+          customer_name: selectedCustomerId ? '' : walkinName.trim(),
+          phone: selectedCustomerId ? '' : walkinPhone.trim(),
+          items: items.map((i) => ({
+            product_id: i.product_id,
+            quantity: i.quantity,
+            price: i.price
+          })),
+          discount: discountVal,
+          paid_amount: paidVal,
+          payment_method: paymentMethod,
+          reference: reference.trim(),
+          notes: notes.trim()
+        })
+      });
+      setInvoice(created);
+      setItems([]);
+      setSelectedCustomerId('');
+      setWalkinName('');
+      setWalkinPhone('');
+      setDiscount('0');
+      setPaidAmount('');
+      setReference('');
+      setNotes('');
+      await refresh();
+      await loadSales();
+      onNotify?.(`Sales invoice ${created.sale_number} created!`);
+    } catch (err: any) {
+      setError(err.message || 'Could not create sales invoice.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const openInvoice = async (id: number) => {
+    try {
+      const full = await api(`/api/admin/sales/${id}`);
+      setInvoice(full);
+    } catch (err: any) {
+      setError(err.message || 'Could not load invoice details.');
+    }
+  };
+
+  const statusBadgeClass = (status?: string) => {
+    const s = String(status || '').toLowerCase();
+    if (s === 'paid') return 'pay-badge paid';
+    if (s === 'partial') return 'pay-badge partial';
+    return 'pay-badge unpaid';
+  };
+
+  return (
+    <div className="admin-content">
+      <div className="admin-heading no-print">
+        <div>
+          <h1>Sales Management</h1>
+          <p>Create customer sales invoices, print bills, and track sales history</p>
+        </div>
+        <div className="admin-head-actions">
+          <button
+            type="button"
+            className={`btn ${view === 'create' ? 'btn-primary' : 'btn-soft'}`}
+            onClick={() => setView('create')}
+          >
+            <Plus size={15} /> New Sales Invoice
+          </button>
+          <button
+            type="button"
+            className={`btn ${view === 'history' ? 'btn-primary' : 'btn-soft'}`}
+            onClick={() => setView('history')}
+          >
+            <FileSpreadsheet size={15} /> Sales History ({sales.length})
+          </button>
+        </div>
+      </div>
+
+      {invoice && (
+        <div className="panel pos-receipt" id="printable-sales-invoice">
+          <div className="pos-receipt-head no-print">
+            <strong>Sales Invoice — {invoice.sale_number}</strong>
+            <div className="admin-head-actions">
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => window.print()}>
+                <Printer size={14} /> Print Invoice
+              </button>
+              <button type="button" className="btn btn-soft btn-sm" onClick={() => setInvoice(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+          <div className="pos-receipt-paper invoice-paper">
+            <div className="pos-receipt-brand">
+              {settings.logo_url && (
+                <img src={settings.logo_url} alt={settings.company_name || 'Logo'} className="pos-receipt-logo" />
+              )}
+              <strong>{settings.company_name || 'Salman Solar & Electronics'}</strong>
+              {settings.tagline && <small>{settings.tagline}</small>}
+              <small>
+                Phone: {settings.phone || '03052617230'} · Email: {settings.email || 'sales@salmanelectronics.pk'}
+              </small>
+              {settings.address && <small>{settings.address}</small>}
+            </div>
+            <div className="pos-receipt-meta">
+              <span>Invoice #: <strong>{invoice.sale_number}</strong></span>
+              <span>
+                Date:{' '}
+                <strong>
+                  {new Date(invoice.created_at).toLocaleDateString('en-PK', {
+                    year: 'numeric',
+                    month: 'short',
+                    day: 'numeric'
+                  })}
+                </strong>
+              </span>
+              <span>Customer: <strong>{invoice.customer_name || 'Walk-in Customer'}</strong></span>
+              <span>Phone: <strong>{invoice.phone || invoice.customer_phone || '-'}</strong></span>
+              <span>Payment Method: <strong>{invoice.payment_method}</strong></span>
+              <span>
+                Payment Status:{' '}
+                <span className={statusBadgeClass(invoice.payment_status)}>
+                  {invoice.payment_status || 'Paid'}
+                </span>
+              </span>
+            </div>
+            <table className="pos-receipt-table">
+              <thead>
+                <tr>
+                  <th>Product</th>
+                  <th>Qty</th>
+                  <th>Unit Price</th>
+                  <th>Line Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(invoice.items || []).map((i: any, idx: number) => (
+                  <tr key={idx}>
+                    <td>
+                      {i.name}
+                      {i.sku ? ` (${i.sku})` : ''}
+                    </td>
+                    <td>{i.quantity}</td>
+                    <td>{money(i.price)}</td>
+                    <td>{money(Number(i.price) * Number(i.quantity))}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="pos-receipt-totals">
+              <div><span>Subtotal</span><strong>{money(invoice.subtotal)}</strong></div>
+              {Number(invoice.discount || 0) > 0 && (
+                <div><span>Discount</span><strong>-{money(invoice.discount)}</strong></div>
+              )}
+              <div className="grand"><span>Grand Total</span><strong>{money(invoice.total)}</strong></div>
+              <div><span>Paid Amount</span><strong>{money(invoice.paid_amount ?? invoice.total)}</strong></div>
+              <div>
+                <span>Remaining Balance</span>
+                <strong>{money(invoice.remaining_balance ?? 0)}</strong>
+              </div>
+            </div>
+            {invoice.notes && (
+              <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 10 }}>Notes: {invoice.notes}</p>
+            )}
+            <div className="pos-receipt-footer">
+              Thank you for choosing {settings.company_name || 'Salman Solar & Electronics'}!
+            </div>
+          </div>
+        </div>
+      )}
+
+      {view === 'create' ? (
+        <form className="sales-layout no-print" onSubmit={createInvoice}>
+          <div className="panel" style={{ padding: 18 }}>
+            <h3 style={{ marginTop: 0 }}>1. Customer &amp; Products</h3>
+            <div className="form-grid" style={{ marginBottom: 14 }}>
+              <label>
+                Select Existing Customer
+                <select
+                  value={selectedCustomerId}
+                  onChange={(e) => setSelectedCustomerId(e.target.value)}
+                >
+                  <option value="">Walk-in / New Customer</option>
+                  {customers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} {c.phone ? `(${c.phone})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {!selectedCustomerId && (
+                <>
+                  <label>
+                    Customer Name (optional)
+                    <input
+                      value={walkinName}
+                      onChange={(e) => setWalkinName(e.target.value)}
+                      placeholder="Walk-in Customer"
+                    />
+                  </label>
+                  <label>
+                    Customer Phone (optional)
+                    <input
+                      value={walkinPhone}
+                      onChange={(e) => setWalkinPhone(formatPakPhone(e.target.value))}
+                      placeholder="03XXXXXXXXX"
+                    />
+                  </label>
+                </>
+              )}
+            </div>
+
+            <div className="form-grid" style={{ alignItems: 'end', marginBottom: 14 }}>
+              <label style={{ gridColumn: 'span 1' }}>
+                Select Product
+                <select
+                  value={selectedProductId}
+                  onChange={(e) => setSelectedProductId(e.target.value)}
+                >
+                  <option value="">Choose a product...</option>
+                  {products.map((p) => (
+                    <option key={p.id} value={p.id} disabled={p.stock < 1}>
+                      {p.name} — {money(p.discount_price || p.selling_price)} (Stock: {p.stock})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Quantity
+                <input
+                  type="number"
+                  min={1}
+                  value={productQty}
+                  onChange={(e) => setProductQty(Math.max(1, Number(e.target.value || 1)))}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={addProductItem}
+                disabled={!selectedProductId}
+              >
+                <Plus size={15} /> Add Item
+              </button>
+            </div>
+
+            <div className="table-wrap sales-items-table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Product</th>
+                    <th>Unit Price</th>
+                    <th>Quantity</th>
+                    <th>Total</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((item) => (
+                    <tr key={item.product_id}>
+                      <td>
+                        <strong>{item.name}</strong>
+                        <small>In stock: {item.stock}</small>
+                      </td>
+                      <td>
+                        <input
+                          type="number"
+                          min={0}
+                          value={item.price}
+                          onChange={(e) => updateItemPrice(item.product_id, Number(e.target.value))}
+                        />
+                      </td>
+                      <td>
+                        <div className="qty pos-qty">
+                          <button
+                            type="button"
+                            onClick={() => updateItemQty(item.product_id, item.quantity - 1)}
+                          >
+                            <Minus size={12} />
+                          </button>
+                          <span>{item.quantity}</span>
+                          <button
+                            type="button"
+                            onClick={() => updateItemQty(item.product_id, item.quantity + 1)}
+                          >
+                            <Plus size={12} />
+                          </button>
+                        </div>
+                      </td>
+                      <td><strong>{money(item.price * item.quantity)}</strong></td>
+                      <td>
+                        <button
+                          type="button"
+                          className="text-btn danger"
+                          onClick={() => removeItem(item.product_id)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {!items.length && (
+                    <tr>
+                      <td colSpan={5} className="empty-cell">
+                        Select a product above and click Add Item to build the invoice.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside className="panel" style={{ padding: 18 }}>
+            <h3 style={{ marginTop: 0 }}>2. Invoice Summary &amp; Payment</h3>
+            <div className="pos-bill-inputs">
+              <label>
+                Discount (Rs)
+                <input
+                  type="number"
+                  min={0}
+                  value={discount}
+                  onChange={(e) => setDiscount(e.target.value)}
+                />
+              </label>
+              <label>
+                Payment Method
+                <select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)}>
+                  <option value="Cash">Cash</option>
+                  <option value="Bank Transfer">Bank Transfer</option>
+                  <option value="JazzCash">JazzCash</option>
+                  <option value="Easypaisa">Easypaisa</option>
+                  <option value="Card">Card</option>
+                  <option value="Cheque">Cheque</option>
+                  <option value="Other">Other</option>
+                </select>
+              </label>
+              <label>
+                Paid Amount (blank = full)
+                <input
+                  type="number"
+                  min={0}
+                  max={grandTotal}
+                  value={paidAmount}
+                  onChange={(e) => setPaidAmount(e.target.value)}
+                  placeholder={String(grandTotal)}
+                />
+              </label>
+              <label>
+                Reference #
+                <input
+                  value={reference}
+                  onChange={(e) => setReference(e.target.value)}
+                  placeholder="Optional ref"
+                />
+              </label>
+            </div>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, marginBottom: 12 }}>
+              Invoice Notes (optional)
+              <input
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Warranty / delivery / payment terms"
+                style={{ height: 36, border: '1px solid var(--line)', borderRadius: 5, padding: '0 10px' }}
+              />
+            </label>
+            <div className="pos-summary-line">
+              <span>Subtotal</span>
+              <strong>{money(subtotal)}</strong>
+            </div>
+            <div className="pos-summary-line">
+              <span>Discount</span>
+              <strong>-{money(discountVal)}</strong>
+            </div>
+            <div className="pos-summary-line grand">
+              <span>Grand Total</span>
+              <strong>{money(grandTotal)}</strong>
+            </div>
+            <div className="pos-summary-line">
+              <span>Initial Paid</span>
+              <strong>{money(paidVal)}</strong>
+            </div>
+            <div className="pos-summary-line">
+              <span>Remaining Balance</span>
+              <strong style={{ color: remainingVal > 0 ? '#b83232' : 'var(--green)' }}>
+                {money(remainingVal)}
+              </strong>
+            </div>
+            {error && <div className="form-error" style={{ marginTop: 10 }}>{error}</div>}
+            <button
+              type="submit"
+              className="btn btn-primary full"
+              style={{ marginTop: 14 }}
+              disabled={submitting || !items.length}
+            >
+              {submitting ? 'Saving Invoice...' : 'Save & Generate Invoice'}
+            </button>
+          </aside>
+        </form>
+      ) : (
+        <div className="panel table-wrap no-print">
+          <div className="expense-filter-bar">
+            <label className="search-box" style={{ flex: 1, minWidth: 200 }}>
+              <Search size={15} />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search invoice #, customer, phone, method..."
+              />
+            </label>
+            <input
+              type="date"
+              value={fromDate}
+              onChange={(e) => setFromDate(e.target.value)}
+              title="From date"
+              style={{ height: 40, border: '1px solid var(--line)', borderRadius: 6, padding: '0 10px' }}
+            />
+            <input
+              type="date"
+              value={toDate}
+              onChange={(e) => setToDate(e.target.value)}
+              title="To date"
+              style={{ height: 40, border: '1px solid var(--line)', borderRadius: 6, padding: '0 10px' }}
+            />
+            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+              <option value="All">All Statuses</option>
+              <option value="Paid">Paid</option>
+              <option value="Partial">Partial</option>
+              <option value="Unpaid">Unpaid</option>
+            </select>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>Invoice #</th>
+                <th>Date</th>
+                <th>Customer</th>
+                <th>Items</th>
+                <th>Total</th>
+                <th>Paid</th>
+                <th>Balance</th>
+                <th>Status</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {sales.map((s) => (
+                <tr key={s.id}>
+                  <td>
+                    <strong>{s.sale_number}</strong>
+                    <small>{s.source}</small>
+                  </td>
+                  <td>{new Date(s.created_at).toLocaleDateString()}</td>
+                  <td>
+                    {s.customer_name || 'Walk-in Customer'}
+                    {s.customer_phone && <small>{s.customer_phone}</small>}
+                  </td>
+                  <td>{s.item_count}</td>
+                  <td><strong>{money(s.total)}</strong></td>
+                  <td>{money(s.paid_amount)}</td>
+                  <td>{money(s.remaining_balance)}</td>
+                  <td>
+                    <span className={statusBadgeClass(s.payment_status)}>{s.payment_status}</span>
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="btn btn-soft btn-sm"
+                      onClick={() => openInvoice(s.id)}
+                    >
+                      <Printer size={13} /> Invoice
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {!sales.length && (
+                <tr>
+                  <td colSpan={9} className="empty-cell">No sales records match your filters.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AdminPayments({ onNotify }: { onNotify?: AdminNotify }) {
+  const [sales, setSales] = useState<any[]>([]);
+  const [payments, setPayments] = useState<any[]>([]);
+  const [selectedSaleId, setSelectedSaleId] = useState<string>('');
+  const [amount, setAmount] = useState<string>('');
+  const [method, setMethod] = useState<string>('Cash');
+  const [paymentDate, setPaymentDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [reference, setReference] = useState<string>('');
+  const [notes, setNotes] = useState<string>('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const [msg, setMsg] = useState('');
+
+  const [search, setSearch] = useState('');
+  const [methodFilter, setMethodFilter] = useState('All');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+
+  const loadData = useCallback(async () => {
+    const payParams = new URLSearchParams();
+    if (search.trim()) payParams.set('search', search.trim());
+    if (methodFilter !== 'All') payParams.set('method', methodFilter);
+    if (fromDate) payParams.set('from', fromDate);
+    if (toDate) payParams.set('to', toDate);
+    const qs = payParams.toString();
+
+    const [saleRows, paymentRows] = await Promise.all([
+      api('/api/admin/sales').catch(() => []),
+      api(`/api/admin/payments${qs ? `?${qs}` : ''}`).catch(() => [])
+    ]);
+    setSales(saleRows || []);
+    setPayments(paymentRows || []);
+  }, [search, methodFilter, fromDate, toDate]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const selectedSale = useMemo(
+    () => sales.find((s) => String(s.id) === selectedSaleId) || null,
+    [sales, selectedSaleId]
+  );
+
+  const totals = useMemo(() => {
+    const invoiced = sales.reduce((sum, s) => sum + Number(s.total || 0), 0);
+    const paid = sales.reduce((sum, s) => sum + Number(s.paid_amount || 0), 0);
+    const remaining = sales.reduce((sum, s) => sum + Number(s.remaining_balance || 0), 0);
+    return { invoiced, paid, remaining };
+  }, [sales]);
+
+  const submitPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSale) {
+      setError('Please select a sales invoice.');
+      return;
+    }
+    const amt = Number(amount || 0);
+    if (!amt || amt <= 0) {
+      setError('Enter a payment amount greater than 0.');
+      return;
+    }
+    if (amt > Number(selectedSale.remaining_balance || 0) + 0.01) {
+      setError(`Amount cannot exceed remaining balance (${money(selectedSale.remaining_balance)}).`);
+      return;
+    }
+
+    setSubmitting(true);
+    setError('');
+    setMsg('');
+    try {
+      const res = await api('/api/admin/payments', {
+        method: 'POST',
+        body: JSON.stringify({
+          sale_id: selectedSale.id,
+          customer_id: selectedSale.customer_id,
+          amount: amt,
+          method,
+          payment_date: paymentDate,
+          reference: reference.trim(),
+          notes: notes.trim()
+        })
+      });
+      setMsg(
+        `Recorded ${money(amt)} (${method}) for ${selectedSale.sale_number}. Remaining balance: ${money(
+          res.remaining_balance ?? 0
+        )}.`
+      );
+      onNotify?.(`Payment recorded for ${selectedSale.sale_number}!`);
+      setAmount('');
+      setReference('');
+      setNotes('');
+      await loadData();
+    } catch (err: any) {
+      setError(err.message || 'Could not record payment.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="admin-content">
+      <div className="admin-heading">
+        <div>
+          <h1>Payment Management</h1>
+          <p>Record partial or full customer payments against sales invoices and track balances</p>
+        </div>
+      </div>
+
+      <div className="stats-grid" style={{ marginBottom: 18 }}>
+        <div className="panel stat-card">
+          <small>Total Sales Invoiced</small>
+          <strong>{money(totals.invoiced)}</strong>
+        </div>
+        <div className="panel stat-card">
+          <small>Total Paid Amount</small>
+          <strong style={{ color: 'var(--green)' }}>{money(totals.paid)}</strong>
+        </div>
+        <div className="panel stat-card">
+          <small>Remaining Balance</small>
+          <strong style={{ color: totals.remaining > 0 ? '#b83232' : 'var(--green)' }}>
+            {money(totals.remaining)}
+          </strong>
+        </div>
+        <div className="panel stat-card">
+          <small>Payment Entries</small>
+          <strong>{payments.length}</strong>
+        </div>
+      </div>
+
+      <form className="panel" style={{ padding: 18, marginBottom: 18 }} onSubmit={submitPayment}>
+        <h3 style={{ marginTop: 0 }}>Record Customer Payment</h3>
+        <div className="form-grid">
+          <label>
+            Sales Invoice
+            <select
+              value={selectedSaleId}
+              onChange={(e) => {
+                setSelectedSaleId(e.target.value);
+                setError('');
+                const found = sales.find((s) => String(s.id) === e.target.value);
+                if (found && Number(found.remaining_balance || 0) > 0) {
+                  setAmount(String(found.remaining_balance));
+                } else {
+                  setAmount('');
+                }
+              }}
+              required
+            >
+              <option value="">Select sales invoice...</option>
+              {sales.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.sale_number} · {s.customer_name || 'Walk-in'} · Total: {money(s.total)} ·
+                  Remaining: {money(s.remaining_balance)} ({s.payment_status})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Payment Amount (Rs)
+            <input
+              type="number"
+              min={1}
+              step="0.01"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              placeholder="Enter partial or full amount"
+              required
+            />
+          </label>
+          <label>
+            Payment Method
+            <select value={method} onChange={(e) => setMethod(e.target.value)}>
+              <option value="Cash">Cash</option>
+              <option value="Bank Transfer">Bank Transfer</option>
+              <option value="JazzCash">JazzCash</option>
+              <option value="Easypaisa">Easypaisa</option>
+              <option value="Card">Card</option>
+              <option value="Cheque">Cheque</option>
+              <option value="Other">Other</option>
+            </select>
+          </label>
+          <label>
+            Payment Date
+            <input
+              type="date"
+              value={paymentDate}
+              onChange={(e) => setPaymentDate(e.target.value)}
+              required
+            />
+          </label>
+          <label>
+            Reference / Transaction ID
+            <input
+              value={reference}
+              onChange={(e) => setReference(e.target.value)}
+              placeholder="Bank ref, slip #, or cheque #"
+            />
+          </label>
+          <label>
+            Notes
+            <input
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Optional payment note"
+            />
+          </label>
+        </div>
+
+        {selectedSale && (
+          <div className="order-transcript" style={{ width: '100%', marginTop: 12 }}>
+            <div>
+              <span>Invoice Total</span>
+              <strong>{money(selectedSale.total)}</strong>
+            </div>
+            <div>
+              <span>Paid So Far</span>
+              <strong>{money(selectedSale.paid_amount)}</strong>
+            </div>
+            <div>
+              <span>Remaining Balance</span>
+              <strong style={{ color: Number(selectedSale.remaining_balance) > 0 ? '#b83232' : 'var(--green)' }}>
+                {money(selectedSale.remaining_balance)}
+              </strong>
+            </div>
+          </div>
+        )}
+
+        <div className="admin-head-actions" style={{ marginTop: 14, flexWrap: 'wrap' }}>
+          {selectedSale && Number(selectedSale.remaining_balance) > 0 && (
+            <>
+              <button
+                type="button"
+                className="btn btn-soft btn-sm"
+                onClick={() => setAmount(String(selectedSale.remaining_balance))}
+              >
+                Full Balance ({money(selectedSale.remaining_balance)})
+              </button>
+              <button
+                type="button"
+                className="btn btn-soft btn-sm"
+                onClick={() =>
+                  setAmount(String(Math.max(1, Math.round(Number(selectedSale.remaining_balance) / 2))))
+                }
+              >
+                50% Partial
+              </button>
+            </>
+          )}
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={submitting || !selectedSale || Number(selectedSale.remaining_balance || 0) <= 0}
+          >
+            {submitting ? 'Recording...' : 'Record Payment'}
+          </button>
+        </div>
+
+        {msg && <div className="form-success" style={{ marginTop: 12 }}>{msg}</div>}
+        {error && <div className="form-error" style={{ marginTop: 12 }}>{error}</div>}
+      </form>
+
+      <div className="panel table-wrap">
+        <div className="expense-filter-bar">
+          <label className="search-box" style={{ flex: 1, minWidth: 200 }}>
+            <Search size={15} />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search invoice #, customer, reference..."
+            />
+          </label>
+          <select value={methodFilter} onChange={(e) => setMethodFilter(e.target.value)}>
+            <option value="All">All Methods</option>
+            <option value="Cash">Cash</option>
+            <option value="Bank Transfer">Bank Transfer</option>
+            <option value="JazzCash">JazzCash</option>
+            <option value="Easypaisa">Easypaisa</option>
+            <option value="Card">Card</option>
+            <option value="Cheque">Cheque</option>
+            <option value="Other">Other</option>
+          </select>
+          <input
+            type="date"
+            value={fromDate}
+            onChange={(e) => setFromDate(e.target.value)}
+            title="From date"
+            style={{ height: 40, border: '1px solid var(--line)', borderRadius: 6, padding: '0 10px' }}
+          />
+          <input
+            type="date"
+            value={toDate}
+            onChange={(e) => setToDate(e.target.value)}
+            title="To date"
+            style={{ height: 40, border: '1px solid var(--line)', borderRadius: 6, padding: '0 10px' }}
+          />
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Invoice #</th>
+              <th>Customer</th>
+              <th>Method</th>
+              <th>Reference</th>
+              <th>Paid Amount</th>
+              <th>Invoice Total</th>
+              <th>Remaining</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {payments.map((p) => (
+              <tr key={p.id}>
+                <td>{new Date(p.payment_date || p.created_at).toLocaleDateString()}</td>
+                <td><strong>{p.sale_number || p.order_number || '-'}</strong></td>
+                <td>
+                  {p.customer_name || 'Walk-in Customer'}
+                  {p.customer_phone && <small>{p.customer_phone}</small>}
+                </td>
+                <td>{p.method}</td>
+                <td>{p.reference || '-'}</td>
+                <td><strong style={{ color: 'var(--green)' }}>{money(p.amount)}</strong></td>
+                <td>{p.sale_total !== null ? money(p.sale_total) : '-'}</td>
+                <td>{money(p.remaining_balance || 0)}</td>
+                <td>
+                  <span
+                    className={`pay-badge ${
+                      (p.sale_payment_status || p.status || 'paid').toLowerCase() === 'partial'
+                        ? 'partial'
+                        : 'paid'
+                    }`}
+                  >
+                    {p.sale_payment_status || p.status || 'Paid'}
+                  </span>
+                </td>
+              </tr>
+            ))}
+            {!payments.length && (
+              <tr>
+                <td colSpan={9} className="empty-cell">No payment records found.</td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 function AdminCustomers() {
   const [customers, setCustomers] = useState<any[]>([]);
   useEffect(() => {
@@ -5817,7 +6812,7 @@ function AdminSettings({
     setUploadingLogo(true);
     setErrMsg('');
     try {
-      const uploaded = await uploadMediaFiles(files);
+      const uploaded = await uploadMediaFiles(files, 'branding');
       if (uploaded[0]?.url) updateField('logo_url', uploaded[0].url);
     } catch (err: any) {
       setErrMsg(err.message || 'Logo upload failed');
@@ -7138,11 +8133,11 @@ function AdminBackup({
                 downloadAuthenticated(
                   '/api/admin/backup/sql',
                   `salman-backup-${stamp}.sql`,
-                  'MySQL dump (.sql)'
+                  'PostgreSQL dump (.sql)'
                 )
               }
             >
-              <Download size={16} /> Download MySQL (.sql)
+              <Download size={16} /> Download PostgreSQL (.sql)
             </button>
           </div>
         </section>
@@ -7150,7 +8145,7 @@ function AdminBackup({
         <section className="panel backup-card">
           <h3>2. Restore Destroyed / Lost Database</h3>
           <p>
-            If your MySQL database is ever dropped or destroyed, logging in automatically rebuilds
+            If your PostgreSQL database is ever dropped or destroyed, logging in automatically rebuilds
             the empty schema, and uploading your <code>.json</code> backup file restores 100% of
             your data immediately.
           </p>
