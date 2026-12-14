@@ -22,7 +22,7 @@
     "jsonwebtoken": "latest",
     "lucide-react": "latest",
     "multer": "latest",
-    "mysql2": "^3.26.1",
+    "mysql2": "^3.26.5",
     "qrcode": "^1.5.4",
     "react": "latest",
     "react-dom": "latest",
