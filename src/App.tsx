@@ -2032,7 +2032,7 @@ function AdminLogin({ settings }: { settings: SiteSettings }) {
       if (r.user) {
         localStorage.setItem('admin_user', JSON.stringify(r.user));
       }
-      window.location.assign('/admin');
+      window.location.assign('/admin.xyz');
     } catch (x: any) {
       setError(x?.message || 'Unable to sign in. Check the server and try again.');
     } finally {
@@ -2187,10 +2187,10 @@ function Admin({
 
   useEffect(() => {
     if (!localStorage.getItem('admin_token')) {
-      nav('/admin/login');
+      nav('/admin.xyz/login');
       return;
     }
-    loadAdminCatalog().catch(() => nav('/admin/login'));
+    loadAdminCatalog().catch(() => nav('/admin.xyz/login'));
   }, [nav, loadAdminCatalog]);
 
   useEffect(() => {
@@ -2214,7 +2214,7 @@ function Admin({
         headers: { Authorization: `Bearer ${token}` }
       }).catch(() => {});
     }
-    nav('/admin/login');
+    nav('/admin.xyz/login');
   };
 
   const allNavItems = [
@@ -9113,8 +9113,8 @@ export default function App() {
 
   return (
     <Routes>
-      <Route path="/admin/login" element={<AdminLogin settings={settings} />} />
-      <Route path="/admin/*" element={<Admin settings={settings} onDataChange={loadPublicData} />} />
+      <Route path="/admin.xyz/login" element={<AdminLogin settings={settings} />} />
+      <Route path="/admin.xyz/*" element={<Admin settings={settings} onDataChange={loadPublicData} />} />
       <Route
         path="*"
         element={

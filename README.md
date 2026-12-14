@@ -13,7 +13,7 @@ npm run dev
 
 - Website: http://127.0.0.1:5173/
 - API: http://localhost:5000
-- Admin login: http://127.0.0.1:5173/admin/login
+- Admin login: http://127.0.0.1:5173/admin.xyz/login
 
 ## Build & Start (Production / Hostinger)
 

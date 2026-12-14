@@ -64,7 +64,7 @@ If the database is fresh (`public.roles` does not exist yet), `npm start` automa
 
 If you have a JSON backup from the previous MySQL version (e.g. `server/backups/salman-backup-*.json`):
 
-1. Start the app connected to Supabase and log in as Super Admin (`/admin/login`).
+1. Start the app connected to Supabase and log in as Super Admin (`/admin.xyz/login`).
 2. Go to **Admin → Backup & SSD Storage → Upload & Restore Backup (.json)** and upload your `.json` backup.
 3. Existing user password hashes (`$2b$...`) are supported automatically on first login and seamlessly linked into Supabase Auth.
 
