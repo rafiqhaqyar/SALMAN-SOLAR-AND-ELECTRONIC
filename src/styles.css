@@ -396,3 +396,8 @@
   .store-grid .product-card,.offer-share-grid,.category-hero-banner,.home-cat-banner{grid-template-columns:1fr}
   .store-grid .product-media{height:210px}
 }
+.footer-grid{grid-template-columns:2fr 1fr 1fr}
+@media(max-width:640px){
+  .footer-grid{grid-template-columns:1fr 1fr}
+  .topbar-inner span:last-child{display:flex}
+}

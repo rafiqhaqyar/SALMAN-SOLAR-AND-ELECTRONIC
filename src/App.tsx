@@ -406,7 +406,6 @@ function Header({
               WhatsApp: {settings.phone || '03052617230'}
             </a>
           </span>
-          <span>Open 24/7</span>
         </div>
       </header>
       <nav className="nav">
@@ -530,11 +529,6 @@ function Footer({ settings }: { settings: SiteSettings }) {
           </a>
           <p>{settings.email || 'sales@salmanelectronics.pk'}</p>
           <p>{settings.address || 'Main Market, Pakistan'}</p>
-        </div>
-        <div>
-          <h4>Working Hours</h4>
-          <p>Open 24/7</p>
-          <p>Always Available</p>
         </div>
       </div>
       <div className="container copyright">
