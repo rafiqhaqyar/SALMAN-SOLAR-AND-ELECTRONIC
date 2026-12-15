@@ -27,6 +27,7 @@ import {
   ImagePlus,
   Layers,
   Lightbulb,
+  Mail,
   MapPin,
   Menu,
   Minus,
@@ -315,6 +316,9 @@ const cleanTel = (num?: string) => {
   return cleaned || '03052617230';
 };
 
+const isValidMediaUrl = (url?: string) =>
+  !!url && /^(https?:\/\/|\/|data:)/i.test(String(url).trim());
+
 const formatPakPhone = (raw: string) => {
   let clean = raw.replace(/[^\d+]/g, '');
   if (clean.includes('+')) {
@@ -343,11 +347,12 @@ function BrandLogo({
     subtitleOverride ||
     settings.tagline ||
     (name.includes(' ') ? name.slice(shortTitle.length).trim() : 'Solar & Electronics');
+  const hasLogo = isValidMediaUrl(settings.logo_url);
 
   return (
     <>
-      <span className={`brand-mark ${settings.logo_url ? 'has-logo' : ''}`}>
-        {settings.logo_url ? (
+      <span className={`brand-mark ${hasLogo ? 'has-logo' : ''}`}>
+        {hasLogo ? (
           <img src={settings.logo_url} alt={name} className="brand-logo-img" />
         ) : (
           <Sun size={25} />
@@ -646,7 +651,7 @@ function ProductCard({
           </Link>
           <a
             className="btn btn-soft"
-            href={`https://wa.me/${cleanWhatsapp(settings.whatsapp)}?text=${encodeURIComponent(
+            href={`https://wa.me/${cleanWhatsapp(settings.whatsapp || settings.phone)}?text=${encodeURIComponent(
               `Hello, I am interested in ${p.name}. Please provide more information and the latest price.`
             )}`}
             target="_blank"
@@ -672,25 +677,46 @@ function Home({
   add: (p: Product) => void;
   settings: SiteSettings;
 }) {
+  const heroPhone = settings.phone || '03052617230';
+  const heroPhoneHref = `tel:${cleanTel(heroPhone)}`;
+  const heroEmail = settings.email || 'salmansolarandelectronics@gmail.com';
+  const heroAddress = settings.address || 'Pashat Tehsil Salarzai, Bajaur';
+
   return (
     <>
-      <section className="hero">
-        <div className="hero-overlay" />
-        <div className="container hero-inner">
-          <div className="hero-copy">
-            <span className="eyebrow">
-              <Zap size={15} /> Clean Energy. Reliable Power.
-            </span>
-            <h1>Powering homes and businesses with smarter energy.</h1>
-            <p>
-              Premium solar panels, hybrid inverters, lithium batteries and complete installation services.
-            </p>
-            <div className="hero-actions">
+      <section className="hero-banner-section">
+        <div className="hero-banner-frame">
+          <img
+            src="/images/hero-banner.jpg"
+            alt="Salman Solar & Electronics — Clean Energy Bright Future. Solar Panels, Inverters, Batteries, Electronics and Home Appliances."
+            className="hero-banner-img"
+            width={1024}
+            height={576}
+            fetchPriority="high"
+          />
+        </div>
+        <div className="hero-action-bar">
+          <div className="container hero-action-inner">
+            <div className="hero-actions-row">
               <Link className="btn btn-primary btn-lg" to="/products">
                 Shop Products <ArrowRight size={18} />
               </Link>
-              <Link className="btn btn-white btn-lg" to="/services">
+              <Link className="btn btn-gold btn-lg" to="/services">
                 Request Installation
+              </Link>
+            </div>
+            <div className="hero-contact-strip" aria-label="Business Contact Details">
+              <a className="hero-contact-pill" href={heroPhoneHref}>
+                <Phone size={15} />
+                <span>{heroPhone}</span>
+              </a>
+              <a className="hero-contact-pill" href={`mailto:${heroEmail}`}>
+                <Mail size={15} />
+                <span>{heroEmail}</span>
+              </a>
+              <Link className="hero-contact-pill" to="/contact">
+                <MapPin size={15} />
+                <span>{heroAddress}</span>
               </Link>
             </div>
           </div>
@@ -1330,7 +1356,7 @@ function ProductDetail({
               className="btn btn-whatsapp btn-lg"
               target="_blank"
               rel="noreferrer"
-              href={`https://wa.me/${cleanWhatsapp(settings.whatsapp)}?text=${encodeURIComponent(
+              href={`https://wa.me/${cleanWhatsapp(settings.whatsapp || settings.phone)}?text=${encodeURIComponent(
                 `Hello, I am interested in ${p.name}. Please provide more information and the latest price.`
               )}`}
             >
@@ -1536,7 +1562,7 @@ function InstallationPage({ settings }: { settings: SiteSettings }) {
                       </button>
                       <a
                         className="btn btn-soft btn-sm"
-                        href={`https://wa.me/${cleanWhatsapp(settings.whatsapp)}?text=${encodeURIComponent(
+                        href={`https://wa.me/${cleanWhatsapp(settings.whatsapp || settings.phone)}?text=${encodeURIComponent(
                           `Hello, I want details and pricing for "${item.title}" (${item.category}).`
                         )}`}
                         target="_blank"
@@ -1837,7 +1863,7 @@ function ProjectsPage({ settings }: { settings: SiteSettings }) {
                         </button>
                         <a
                           className="btn btn-soft btn-sm"
-                          href={`https://wa.me/${cleanWhatsapp(settings.whatsapp)}?text=${encodeURIComponent(
+                          href={`https://wa.me/${cleanWhatsapp(settings.whatsapp || settings.phone)}?text=${encodeURIComponent(
                             `Hello, I saw your completed project "${proj.title}" and want a quote for a similar system.`
                           )}`}
                           target="_blank"
@@ -5717,8 +5743,8 @@ function AdminQR({ settings }: { settings: SiteSettings }) {
 
         <div className="panel qr-poster" id="printable-qr-poster">
           <div className="qr-poster-brand">
-            <span className={`brand-mark ${settings.logo_url ? 'has-logo' : ''}`}>
-              {settings.logo_url ? (
+            <span className={`brand-mark ${isValidMediaUrl(settings.logo_url) ? 'has-logo' : ''}`}>
+              {isValidMediaUrl(settings.logo_url) ? (
                 <img
                   src={settings.logo_url}
                   alt={settings.company_name || 'Logo'}
@@ -6229,7 +6255,7 @@ function AdminSales({
           </div>
           <div className="pos-receipt-paper invoice-paper">
             <div className="pos-receipt-brand">
-              {settings.logo_url && (
+              {isValidMediaUrl(settings.logo_url) && (
                 <img src={settings.logo_url} alt={settings.company_name || 'Logo'} className="pos-receipt-logo" />
               )}
               <strong>{settings.company_name || 'Salman Solar & Electronics'}</strong>
@@ -7407,8 +7433,7 @@ function AdminSettings({
   const updateField = (key: keyof SiteSettings, val: string) =>
     setForm((prev) => ({ ...prev, [key]: val }));
 
-  const validLogoUrl =
-    !!form.logo_url && /^(https?:\/\/|\/|data:)/i.test(String(form.logo_url).trim());
+  const validLogoUrl = isValidMediaUrl(form.logo_url);
 
   const uploadLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -7815,7 +7840,7 @@ function AdminPOS({
           </div>
           <div className="pos-receipt-paper">
             <div className="pos-receipt-brand">
-              {settings.logo_url && (
+              {isValidMediaUrl(settings.logo_url) && (
                 <img src={settings.logo_url} alt={settings.company_name || 'Logo'} className="pos-receipt-logo" />
               )}
               <strong>{settings.company_name || 'Salman Solar & Electronics'}</strong>
@@ -9804,6 +9829,18 @@ export default function App() {
               <Route path="/services" element={<InstallationPage settings={settings} />} />
               <Route path="/projects" element={<ProjectsPage settings={settings} />} />
               <Route path="/contact" element={<SimplePage kind="contact" settings={settings} />} />
+              <Route
+                path="*"
+                element={
+                  <main className="container empty">
+                    <h2>Page not found</h2>
+                    <p>The page you requested does not exist.</p>
+                    <Link className="btn btn-primary" to="/">
+                      Back to Home
+                    </Link>
+                  </main>
+                }
+              />
             </Routes>
             <Footer settings={settings} />
             <WhatsApp settings={settings} />

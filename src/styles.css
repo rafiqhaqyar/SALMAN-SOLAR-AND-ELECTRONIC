@@ -401,3 +401,25 @@
   .footer-grid{grid-template-columns:1fr 1fr}
   .topbar-inner span:last-child{display:flex}
 }
+
+/* Full-Width Uncropped Commercial Hero Welcome Banner */
+.hero-banner-section{width:100%;overflow:hidden;border-bottom:1px solid var(--line)}
+.hero-banner-frame{width:100%;margin:0;padding:0}
+.hero-banner-img{display:block;width:100%;height:auto}
+.hero-action-bar{background:linear-gradient(90deg,#071a38 0%,#0d4531 100%);border-top:2px solid rgba(244,185,66,.55);padding:14px 0}
+.hero-action-inner{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.hero-actions-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.btn-gold{background:linear-gradient(135deg,#f4b942 0%,#e0991f 100%);color:#0a2239;box-shadow:0 8px 20px rgba(244,185,66,.28)}
+.btn-gold:hover{filter:brightness(1.06)}
+.hero-contact-strip{display:flex;flex-wrap:wrap;gap:8px}
+.hero-contact-pill{display:inline-flex;align-items:center;gap:7px;padding:8px 13px;border-radius:8px;background:rgba(7,26,52,.78);border:1px solid rgba(255,255,255,.22);color:#fff;font-size:12.5px;font-weight:700;transition:.18s}
+.hero-contact-pill svg{color:#fbd36b;flex-shrink:0}
+.hero-contact-pill:hover{background:rgba(22,116,71,.92);border-color:#fbd36b;transform:translateY(-1px)}
+@media(max-width:780px){
+  .hero-action-inner{flex-direction:column;align-items:stretch}
+  .hero-actions-row{width:100%}
+  .hero-actions-row .btn{flex:1;min-width:140px}
+}
+@media(max-width:640px){
+  .hero-contact-pill{width:100%;justify-content:flex-start}
+}
