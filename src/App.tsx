@@ -319,6 +319,10 @@ const cleanTel = (num?: string) => {
 const isValidMediaUrl = (url?: string) =>
   !!url && /^(https?:\/\/|\/|data:)/i.test(String(url).trim());
 
+const DEFAULT_LOGO_URL = '/images/profile-logo.png';
+const resolveLogoUrl = (url?: string) =>
+  isValidMediaUrl(url) ? String(url).trim() : DEFAULT_LOGO_URL;
+
 const formatPakPhone = (raw: string) => {
   let clean = raw.replace(/[^\d+]/g, '');
   if (clean.includes('+')) {
@@ -347,16 +351,12 @@ function BrandLogo({
     subtitleOverride ||
     settings.tagline ||
     (name.includes(' ') ? name.slice(shortTitle.length).trim() : 'Solar & Electronics');
-  const hasLogo = isValidMediaUrl(settings.logo_url);
+  const logoUrl = resolveLogoUrl(settings.logo_url);
 
   return (
     <>
-      <span className={`brand-mark ${hasLogo ? 'has-logo' : ''}`}>
-        {hasLogo ? (
-          <img src={settings.logo_url} alt={name} className="brand-logo-img" />
-        ) : (
-          <Sun size={25} />
-        )}
+      <span className="brand-mark has-logo">
+        <img src={logoUrl} alt={name} className="brand-logo-img" />
       </span>
       <span>
         <strong>{shortTitle}</strong>
@@ -5743,16 +5743,12 @@ function AdminQR({ settings }: { settings: SiteSettings }) {
 
         <div className="panel qr-poster" id="printable-qr-poster">
           <div className="qr-poster-brand">
-            <span className={`brand-mark ${isValidMediaUrl(settings.logo_url) ? 'has-logo' : ''}`}>
-              {isValidMediaUrl(settings.logo_url) ? (
-                <img
-                  src={settings.logo_url}
-                  alt={settings.company_name || 'Logo'}
-                  className="brand-logo-img"
-                />
-              ) : (
-                <Sun size={28} />
-              )}
+            <span className="brand-mark has-logo">
+              <img
+                src={resolveLogoUrl(settings.logo_url)}
+                alt={settings.company_name || 'Logo'}
+                className="brand-logo-img"
+              />
             </span>
             <div>
               <strong>{settings.company_name || 'Salman Solar & Electronics'}</strong>
@@ -6255,9 +6251,11 @@ function AdminSales({
           </div>
           <div className="pos-receipt-paper invoice-paper">
             <div className="pos-receipt-brand">
-              {isValidMediaUrl(settings.logo_url) && (
-                <img src={settings.logo_url} alt={settings.company_name || 'Logo'} className="pos-receipt-logo" />
-              )}
+              <img
+                src={resolveLogoUrl(settings.logo_url)}
+                alt={settings.company_name || 'Logo'}
+                className="pos-receipt-logo"
+              />
               <strong>{settings.company_name || 'Salman Solar & Electronics'}</strong>
               {settings.tagline && <small>{settings.tagline}</small>}
               <small>
@@ -7525,12 +7523,12 @@ function AdminSettings({
         <div className="media-box logo-settings-box">
           <div className="media-box-head">
             <div className="logo-preview-row">
-              <span className={`brand-mark ${validLogoUrl ? 'has-logo' : ''}`}>
-                {validLogoUrl ? (
-                  <img src={form.logo_url} alt="Website logo" className="brand-logo-img" />
-                ) : (
-                  <Sun size={24} />
-                )}
+              <span className="brand-mark has-logo">
+                <img
+                  src={validLogoUrl ? form.logo_url : DEFAULT_LOGO_URL}
+                  alt="Website logo"
+                  className="brand-logo-img"
+                />
               </span>
               <div>
                 <strong>Website Logo</strong>
@@ -7840,9 +7838,11 @@ function AdminPOS({
           </div>
           <div className="pos-receipt-paper">
             <div className="pos-receipt-brand">
-              {isValidMediaUrl(settings.logo_url) && (
-                <img src={settings.logo_url} alt={settings.company_name || 'Logo'} className="pos-receipt-logo" />
-              )}
+              <img
+                src={resolveLogoUrl(settings.logo_url)}
+                alt={settings.company_name || 'Logo'}
+                className="pos-receipt-logo"
+              />
               <strong>{settings.company_name || 'Salman Solar & Electronics'}</strong>
               {settings.tagline && <small>{settings.tagline}</small>}
               <small>
