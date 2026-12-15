@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import compression from 'compression';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
@@ -109,6 +110,8 @@ const formatProduct = (p) => ({
     p.discount_price !== null && p.discount_price !== undefined ? Number(p.discount_price) : null,
   stock: Number(p.stock || 0),
   min_stock: Number(p.min_stock || 0),
+  offer_percent: Number(p.offer_percent || 0),
+  offer_label: String(p.offer_label || ''),
   featured: toFlag(p.featured, 0),
   best_selling: toFlag(p.best_selling, 0),
   published: toFlag(p.published, 1),
@@ -155,10 +158,15 @@ async function ensureUniqueSlug(table, baseName, excludeId = null) {
   }
 }
 
+let schemaVerified = false;
 async function ensureSchemaTables() {
+  if (schemaVerified) return;
   assertDbConfigured();
   const { rows: existing } = await query("SELECT to_regclass('public.roles') AS tbl");
-  if (existing[0]?.tbl) return;
+  if (existing[0]?.tbl) {
+    schemaVerified = true;
+    return;
+  }
 
   const migrationsDir = MIGRATIONS_DIR;
   const files = fs
@@ -172,6 +180,7 @@ async function ensureSchemaTables() {
       await pool.query(sqlText);
     }
   }
+  schemaVerified = true;
 }
 
 async function findAuthUserByEmail(email) {
@@ -311,6 +320,7 @@ async function initDatabase() {
 
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
+app.use(compression());
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
@@ -396,9 +406,29 @@ const upload = multer({
   }
 });
 
+const AUTH_CACHE_TTL_MS = 45 * 1000;
+const authCache = new Map();
+
+function invalidateAuthCache({ token, userId } = {}) {
+  if (token) authCache.delete(token);
+  if (userId) {
+    for (const [k, v] of authCache.entries()) {
+      if (v?.user?.id === Number(userId)) authCache.delete(k);
+    }
+  }
+}
+
 async function auth(req, res, next) {
   const token = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
   if (!token) return res.status(401).json({ message: 'Authentication required' });
+
+  const cached = authCache.get(token);
+  if (cached && cached.expiresAt > Date.now()) {
+    req.user = cached.user;
+    req.accessToken = token;
+    return next();
+  }
+  if (cached) authCache.delete(token);
 
   try {
     assertSupabaseAuthConfigured();
@@ -455,7 +485,13 @@ async function auth(req, res, next) {
       profile.auth_user_id = authUser.id;
     }
 
-    req.user = formatUser(profile);
+    const formatted = formatUser(profile);
+    if (authCache.size > 500) {
+      const firstKey = authCache.keys().next().value;
+      if (firstKey) authCache.delete(firstKey);
+    }
+    authCache.set(token, { user: formatted, expiresAt: Date.now() + AUTH_CACHE_TTL_MS });
+    req.user = formatted;
     req.accessToken = token;
     next();
   } catch (err) {
@@ -673,8 +709,27 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
   }
 });
 
+app.post('/api/auth/refresh', async (req, res) => {
+  const refreshToken = String(req.body?.refresh_token || '').trim();
+  if (!refreshToken) return res.status(400).json({ message: 'Refresh token is required' });
+  try {
+    assertSupabaseAuthConfigured();
+    const { data, error } = await supabaseAuth.auth.refreshSession({ refresh_token: refreshToken });
+    if (error || !data?.session?.access_token) {
+      return res.status(401).json({ message: error?.message || 'Session expired. Please sign in again.' });
+    }
+    res.json({
+      token: data.session.access_token,
+      refresh_token: data.session.refresh_token
+    });
+  } catch (err) {
+    res.status(401).json({ message: err.message || 'Session refresh failed' });
+  }
+});
+
 app.post('/api/auth/logout', async (req, res) => {
   const token = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
+  if (token) invalidateAuthCache({ token });
   if (token && supabaseAdmin) {
     try {
       await supabaseAdmin.auth.admin.signOut(token);
@@ -779,6 +834,7 @@ app.put('/api/auth/profile', auth, async (req, res) => {
       email,
       user.id
     ]);
+    invalidateAuthCache({ userId: user.id });
 
     let nextToken = req.accessToken;
     if (newPassword) {
@@ -934,6 +990,7 @@ app.put('/api/admin/users/:id', auth, requireAdmin, async (req, res) => {
       'UPDATE public.users SET name = $1, email = $2, role_id = $3, active = $4 WHERE id = $5',
       [name, email, nextRoleId, nextActive, targetId]
     );
+    invalidateAuthCache({ userId: targetId });
 
     const { rows } = await query(
       `SELECT u.id, u.auth_user_id, u.name, u.email, u.role_id, u.active, u.created_at, r.name AS role
@@ -961,6 +1018,7 @@ app.delete('/api/admin/users/:id', auth, requireAdmin, async (req, res) => {
     );
     const target = rows[0];
     await query('DELETE FROM public.users WHERE id = $1', [targetId]);
+    invalidateAuthCache({ userId: targetId });
     if (target?.auth_user_id && supabaseAdmin) {
       await supabaseAdmin.auth.admin.deleteUser(target.auth_user_id).catch(() => {});
     }
@@ -973,6 +1031,7 @@ app.delete('/api/admin/users/:id', auth, requireAdmin, async (req, res) => {
 app.get('/api/settings', async (_req, res) => {
   try {
     const { rows } = await query('SELECT "key", "value" FROM public.settings');
+    res.setHeader('Cache-Control', 'no-store');
     res.json(Object.fromEntries(rows.map((r) => [r.key, r.value])));
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1022,7 +1081,11 @@ app.put('/api/settings', auth, requireAdmin, async (req, res) => {
     if (prevLogo && prevLogo !== nextLogo) {
       await cleanupUnusedBucketMedia([prevLogo]);
     }
-    res.json({ message: 'Settings saved' });
+    const { rows: updatedRows } = await query('SELECT "key", "value" FROM public.settings');
+    res.json({
+      ...Object.fromEntries(updatedRows.map((r) => [r.key, r.value])),
+      message: 'Settings saved'
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -1065,6 +1128,7 @@ async function queryCategoriesWithCounts(onlyPublished = false) {
 
 app.get('/api/categories', async (_req, res) => {
   try {
+    res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=15');
     res.json(await queryCategoriesWithCounts(true));
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1208,6 +1272,7 @@ app.get('/api/products', async (req, res) => {
     sql += ' ORDER BY p.created_at DESC, p.id DESC';
 
     const { rows } = await query(sql, params);
+    res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=15');
     res.json(rows.map(formatProduct));
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1247,6 +1312,7 @@ app.get('/api/admin/products', auth, async (req, res) => {
     }
     sql += ' ORDER BY p.id DESC';
     const { rows } = await query(sql, params);
+    res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=15');
     res.json(rows.map(formatProduct));
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1264,13 +1330,21 @@ app.post('/api/admin/products', auth, async (req, res) => {
     const categoryId = b.category_id ? Number(b.category_id) : null;
     const images = JSON.stringify(parseMedia(b.images));
     const videos = JSON.stringify(parseMedia(b.videos));
+    const sellingPrice = Number(b.selling_price || 0);
+    const offerPercent = Math.max(0, Math.min(99, Math.round(Number(b.offer_percent || 0))));
+    const offerLabel = String(b.offer_label || '').trim() || (offerPercent > 0 ? `${offerPercent}% OFF` : '');
+    let discountPrice = b.discount_price ? Number(b.discount_price) : null;
+    if (!discountPrice && offerPercent > 0 && sellingPrice > 0) {
+      discountPrice = Math.round(sellingPrice * (1 - offerPercent / 100));
+    }
 
     const { rows } = await query(
       `INSERT INTO public.products (
         name, slug, category_id, brand, model, sku, short_description, description, specifications,
-        purchase_price, selling_price, discount_price, stock, min_stock, warranty, images, videos,
+        purchase_price, selling_price, discount_price, offer_percent, offer_label,
+        stock, min_stock, warranty, images, videos,
         featured, best_selling, published
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17::jsonb, $18, $19, $20)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19::jsonb, $20, $21, $22)
       RETURNING id`,
       [
         name,
@@ -1283,8 +1357,10 @@ app.post('/api/admin/products', auth, async (req, res) => {
         b.description || '',
         b.specifications || '',
         Number(b.purchase_price || 0),
-        Number(b.selling_price || 0),
-        b.discount_price ? Number(b.discount_price) : null,
+        sellingPrice,
+        discountPrice,
+        offerPercent,
+        offerLabel,
         Number(b.stock || 0),
         Number(b.min_stock || 5),
         b.warranty || '',
@@ -1323,15 +1399,23 @@ app.put('/api/admin/products/:id', auth, async (req, res) => {
     const nextVideos = parseMedia(b.videos);
     const images = JSON.stringify(nextImages);
     const videos = JSON.stringify(nextVideos);
+    const sellingPrice = Number(b.selling_price || 0);
+    const offerPercent = Math.max(0, Math.min(99, Math.round(Number(b.offer_percent || 0))));
+    const offerLabel = String(b.offer_label || '').trim() || (offerPercent > 0 ? `${offerPercent}% OFF` : '');
+    let discountPrice = b.discount_price ? Number(b.discount_price) : null;
+    if (!discountPrice && offerPercent > 0 && sellingPrice > 0) {
+      discountPrice = Math.round(sellingPrice * (1 - offerPercent / 100));
+    }
 
     await query(
       `UPDATE public.products SET
         name = $1, slug = $2, category_id = $3, brand = $4, model = $5, sku = $6,
         short_description = $7, description = $8, specifications = $9,
         purchase_price = $10, selling_price = $11, discount_price = $12,
-        stock = $13, min_stock = $14, warranty = $15, images = $16::jsonb, videos = $17::jsonb,
-        featured = $18, best_selling = $19, published = $20
-       WHERE id = $21`,
+        offer_percent = $13, offer_label = $14,
+        stock = $15, min_stock = $16, warranty = $17, images = $18::jsonb, videos = $19::jsonb,
+        featured = $20, best_selling = $21, published = $22
+       WHERE id = $23`,
       [
         name,
         slug,
@@ -1343,8 +1427,10 @@ app.put('/api/admin/products/:id', auth, async (req, res) => {
         b.description || '',
         b.specifications || '',
         Number(b.purchase_price || 0),
-        Number(b.selling_price || 0),
-        b.discount_price ? Number(b.discount_price) : null,
+        sellingPrice,
+        discountPrice,
+        offerPercent,
+        offerLabel,
         Number(b.stock || 0),
         Number(b.min_stock || 5),
         b.warranty || '',
@@ -1546,20 +1632,31 @@ app.post('/api/orders', async (req, res) => {
 app.get('/api/admin/orders', auth, requireAdmin, async (_req, res) => {
   try {
     const { rows } = await query(
-      `SELECT o.*, c.name AS customer_name_db
+      `SELECT o.*, c.name AS customer_name_db,
+              COALESCE((SELECT SUM(p.amount) FROM public.payments p WHERE p.order_id = o.id AND p.status = 'Paid'), 0) AS paid_amount
        FROM public.orders o
        LEFT JOIN public.customers c ON c.id = o.customer_id
        ORDER BY o.id DESC`
     );
     res.json(
-      rows.map((o) => ({
-        ...o,
-        id: Number(o.id),
-        total: Number(o.total || 0),
-        subtotal: Number(o.subtotal || 0),
-        discount: Number(o.discount || 0),
-        delivery: Number(o.delivery || 0)
-      }))
+      rows.map((o) => {
+        const total = Number(o.total || 0);
+        const paid =
+          o.payment_status === 'Paid' && Number(o.paid_amount || 0) === 0
+            ? total
+            : Number(o.paid_amount || 0);
+        return {
+          ...o,
+          id: Number(o.id),
+          customer_id: o.customer_id ? Number(o.customer_id) : null,
+          total,
+          subtotal: Number(o.subtotal || 0),
+          discount: Number(o.discount || 0),
+          delivery: Number(o.delivery || 0),
+          paid_amount: paid,
+          remaining_balance: Math.max(0, Number((total - paid).toFixed(2)))
+        };
+      })
     );
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1737,12 +1834,65 @@ app.post('/api/admin/payments', auth, requireAdmin, async (req, res) => {
         };
       }
 
+      if (orderId) {
+        const { rows: ordRows } = await client.query(
+          'SELECT id, order_number, customer_id, total FROM public.orders WHERE id = $1 FOR UPDATE',
+          [orderId]
+        );
+        const ord = ordRows[0];
+        if (!ord) throw new Error('Website order not found');
+        if (!customerId && ord.customer_id) customerId = Number(ord.customer_id);
+
+        const { rows: prevPaidRows } = await client.query(
+          "SELECT COALESCE(SUM(amount), 0) AS paid FROM public.payments WHERE order_id = $1 AND status = 'Paid'",
+          [orderId]
+        );
+        const ordTotal = Number(ord.total || 0);
+        const alreadyPaid = Number(prevPaidRows[0]?.paid || 0);
+        const remaining = Math.max(0, Number((ordTotal - alreadyPaid).toFixed(2)));
+        if (remaining > 0 && amount > remaining + 0.01) {
+          throw new Error(
+            `Payment amount (${amount}) exceeds remaining balance (${remaining}) on ${ord.order_number}`
+          );
+        }
+
+        const { rows: payRows } = await client.query(
+          `INSERT INTO public.payments (order_id, sale_id, customer_id, amount, method, status, reference, payment_date, notes)
+           VALUES ($1, NULL, $2, $3, $4, 'Paid', $5, $6, $7)
+           RETURNING *`,
+          [
+            orderId,
+            customerId,
+            amount,
+            method,
+            String(b.reference || ord.order_number).trim(),
+            validDate.toISOString(),
+            String(b.notes || '').trim()
+          ]
+        );
+        const nextPaid = Math.min(ordTotal, Number((alreadyPaid + amount).toFixed(2)));
+        const nextStatus = nextPaid >= ordTotal - 0.01 ? 'Paid' : 'Partial';
+        await client.query('UPDATE public.orders SET payment_status = $1 WHERE id = $2', [
+          nextStatus,
+          orderId
+        ]);
+        return {
+          ...payRows[0],
+          id: Number(payRows[0].id),
+          amount: Number(payRows[0].amount),
+          order_number: ord.order_number,
+          sale_total: ordTotal,
+          sale_paid_amount: nextPaid,
+          remaining_balance: Math.max(0, Number((ordTotal - nextPaid).toFixed(2))),
+          sale_payment_status: nextStatus
+        };
+      }
+
       const { rows } = await client.query(
         `INSERT INTO public.payments (order_id, sale_id, customer_id, amount, method, status, reference, payment_date, notes)
-         VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8)
+         VALUES (NULL, NULL, $1, $2, $3, $4, $5, $6, $7)
          RETURNING *`,
         [
-          orderId,
           customerId,
           amount,
           method,
@@ -1752,9 +1902,6 @@ app.post('/api/admin/payments', auth, requireAdmin, async (req, res) => {
           String(b.notes || '').trim()
         ]
       );
-      if (orderId && String(b.status || 'Paid') === 'Paid') {
-        await client.query("UPDATE public.orders SET payment_status = 'Paid' WHERE id = $1", [orderId]);
-      }
       return { ...rows[0], id: Number(rows[0].id), amount: Number(rows[0].amount) };
     });
 
@@ -3266,10 +3413,15 @@ const escapePgLiteral = (val) => {
 };
 
 async function buildDatabaseBackup() {
+  const results = await Promise.all(
+    BACKUP_TABLES.map(async (table) => {
+      const { rows } = await query(`SELECT * FROM public."${table}"`);
+      return [table, rows];
+    })
+  );
   const tables = {};
   const counts = {};
-  for (const table of BACKUP_TABLES) {
-    const { rows } = await query(`SELECT * FROM public."${table}"`);
+  for (const [table, rows] of results) {
     tables[table] = rows;
     counts[table] = rows.length;
   }
@@ -3604,6 +3756,10 @@ app.post(
 
 // Serve built React frontend in production (Hostinger Node.js hosting)
 if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
+  app.use(
+    '/assets',
+    express.static(path.join(DIST_DIR, 'assets'), { maxAge: '1y', immutable: true })
+  );
   app.use(express.static(DIST_DIR));
   app.get(/^(?!\/api(?:\/|$)|\/uploads(?:\/|$)).*/, (_req, res) => {
     res.sendFile(path.join(DIST_DIR, 'index.html'));

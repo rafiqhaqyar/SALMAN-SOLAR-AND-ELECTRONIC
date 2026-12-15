@@ -12,6 +12,7 @@ import {
   Calendar,
   CheckCircle2,
   ChevronDown,
+  Copy,
   Cpu,
   CreditCard,
   Database,
@@ -41,9 +42,11 @@ import {
   RotateCcw,
   Search,
   Settings,
+  Share2,
   ShieldCheck,
   ShoppingCart,
   Sun,
+  Tag,
   Trash2,
   TrendingUp,
   Truck,
@@ -88,6 +91,8 @@ type Product = {
   purchase_price: number;
   selling_price: number;
   discount_price: number | null;
+  offer_percent?: number;
+  offer_label?: string;
   stock: number;
   min_stock: number;
   warranty: string;
@@ -182,26 +187,114 @@ function CategoryIcon({ name, size = 20 }: { name?: string; size?: number }) {
   return <Icon size={size} />;
 }
 
-const api = async (url: string, options?: RequestInit) => {
+let refreshSessionPromise: Promise<string | null> | null = null;
+
+const refreshAdminSession = async (): Promise<string | null> => {
+  const refreshToken = localStorage.getItem('admin_refresh_token');
+  if (!refreshToken) return null;
+  if (!refreshSessionPromise) {
+    refreshSessionPromise = fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: refreshToken })
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const data = await res.json().catch(() => null);
+        if (data?.token) {
+          localStorage.setItem('admin_token', data.token);
+          if (data.refresh_token) localStorage.setItem('admin_refresh_token', data.refresh_token);
+          if (data.user) localStorage.setItem('admin_user', JSON.stringify(data.user));
+          return String(data.token);
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        refreshSessionPromise = null;
+      });
+  }
+  return refreshSessionPromise;
+};
+
+const clearAdminSession = () => {
+  localStorage.removeItem('admin_token');
+  localStorage.removeItem('admin_refresh_token');
+  localStorage.removeItem('admin_user');
+};
+
+const compressImageForUpload = async (file: File): Promise<File> => {
+  const compressible = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(file.type);
+  if (!compressible || file.size <= 650 * 1024) return file;
+  try {
+    const bitmap = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      const objUrl = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(objUrl);
+        resolve(img);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        reject(new Error('Image decode failed'));
+      };
+      img.src = objUrl;
+    });
+    const maxDim = 1600;
+    const scale = Math.min(1, maxDim / Math.max(bitmap.width || 1, bitmap.height || 1));
+    const width = Math.max(1, Math.round((bitmap.width || 1) * scale));
+    const height = Math.max(1, Math.round((bitmap.height || 1) * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    const outType = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, outType, outType === 'image/jpeg' ? 0.84 : undefined)
+    );
+    if (!blob || blob.size >= file.size) return file;
+    const safeName = file.name.replace(/\.[^.]+$/, '') + (outType === 'image/png' ? '.png' : '.jpg');
+    return new File([blob], safeName, { type: outType });
+  } catch {
+    return file;
+  }
+};
+
+const api = async (url: string, options?: RequestInit, retryAuth = true): Promise<any> => {
   const token = localStorage.getItem('admin_token');
   const isFormData = options?.body instanceof FormData;
-  const res = await fetch(url, {
-    ...options,
-    headers: {
-      ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...options?.headers
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      cache: 'no-store',
+      ...options,
+      headers: {
+        ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...options?.headers
+      }
+    });
+  } catch {
+    throw new Error('Could not reach the server. Please check your internet connection or try a smaller file.');
+  }
+  if (res.status === 401 && retryAuth) {
+    const newToken = await refreshAdminSession();
+    if (newToken) {
+      return api(url, options, false);
     }
-  });
+  }
   if (!res.ok) {
-    throw new Error((await res.json().catch(() => ({ message: 'Request failed' }))).message);
+    throw new Error((await res.json().catch(() => ({ message: 'Request failed' }))).message || 'Request failed');
   }
   return res.json();
 };
 
 const uploadMediaFiles = async (files: FileList | File[], folder = 'media') => {
+  const prepared = await Promise.all(Array.from(files).map((file) => compressImageForUpload(file)));
   const formData = new FormData();
-  Array.from(files).forEach((file) => formData.append('files', file));
+  prepared.forEach((file) => formData.append('files', file));
   const data = await api(`/api/uploads?folder=${encodeURIComponent(folder)}`, {
     method: 'POST',
     body: formData
@@ -234,7 +327,7 @@ const validatePakPhone = (phone: string, required = true): string => {
   const val = phone.trim();
   if (!val) return required ? 'Phone number is required' : '';
   if (/^03\d{9}$/.test(val) || /^\+923\d{9}$/.test(val)) return '';
-  return 'Enter a valid Pakistani number starting with 03 (11 digits) or +923 (e.g. +923229594616).';
+  return 'Enter a valid Pakistani number starting with 03 (11 digits) or +923 (e.g. +923XXXXXXXXX).';
 };
 
 function BrandLogo({
@@ -313,7 +406,7 @@ function Header({
               WhatsApp: {settings.phone || '03052617230'}
             </a>
           </span>
-          <span>Mon-Sat: 9:00 AM - 8:00 PM</span>
+          <span>Open 24/7</span>
         </div>
       </header>
       <nav className="nav">
@@ -440,8 +533,8 @@ function Footer({ settings }: { settings: SiteSettings }) {
         </div>
         <div>
           <h4>Working Hours</h4>
-          <p>Monday-Saturday</p>
-          <p>9:00 AM - 8:00 PM</p>
+          <p>Open 24/7</p>
+          <p>Always Available</p>
         </div>
       </div>
       <div className="container copyright">
@@ -469,6 +562,44 @@ function WhatsApp({ settings }: { settings: SiteSettings }) {
   );
 }
 
+const getProductOfferLabel = (p: Partial<Product>): string => {
+  const custom = String(p.offer_label || '').trim();
+  if (custom) return custom;
+  const explicitPct = Number(p.offer_percent || 0);
+  if (explicitPct > 0) return `${explicitPct}% OFF`;
+  const sell = Number(p.selling_price || 0);
+  const disc = Number(p.discount_price || 0);
+  if (sell > 0 && disc > 0 && disc < sell) {
+    const calc = Math.round(((sell - disc) / sell) * 100);
+    return calc > 0 ? `${calc}% OFF` : 'SPECIAL OFFER';
+  }
+  return '';
+};
+
+const buildOfferShareText = (p: Product, shopName = 'Salman Solar & Electronics') => {
+  const offer = getProductOfferLabel(p);
+  const sell = Number(p.selling_price || 0);
+  const disc = Number(p.discount_price || 0);
+  const finalPrice = disc > 0 && disc < sell ? disc : sell;
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const productUrl = origin ? `${origin}/products/${p.slug}` : `/products/${p.slug}`;
+  return [
+    offer ? `🔥 *${offer} — ${shopName}*` : `☀️ *${shopName} Featured Product*`,
+    ``,
+    `*${p.name}*`,
+    p.category ? `Category: ${p.category}` : '',
+    p.brand ? `Brand: ${p.brand}` : '',
+    offer && disc > 0 && disc < sell
+      ? `Original Price: ~${money(sell)}~\nOffer Price: *${money(finalPrice)}* (${offer})`
+      : `Price: *${money(finalPrice)}*`,
+    p.short_description ? `\n${p.short_description}` : '',
+    ``,
+    `View full details & order: ${productUrl}`
+  ]
+    .filter(Boolean)
+    .join('\n');
+};
+
 function ProductCard({
   p,
   add,
@@ -481,10 +612,16 @@ function ProductCard({
   const price = p.discount_price || p.selling_price;
   const hasVideo = (p.videos || []).length > 0;
   const picCount = (p.images || []).length;
+  const offerText = getProductOfferLabel(p);
   return (
     <article className="product-card">
       <Link className="product-media" to={`/products/${p.slug}`}>
         <img src={p.images?.[0] || FALLBACK_IMG} alt={p.name} loading="lazy" />
+        {offerText && (
+          <span className="offer-tag">
+            <Tag size={11} /> {offerText}
+          </span>
+        )}
         <span className="stock-tag">{p.stock > 0 ? 'In Stock' : 'Out of Stock'}</span>
         {hasVideo && (
           <span className="video-tag">
@@ -494,18 +631,25 @@ function ProductCard({
         {picCount > 1 && <span className="proj-pic-count">{picCount} photos</span>}
       </Link>
       <div className="product-body">
-        <small>{p.category || p.brand || 'General'}</small>
+        <div className="product-meta-row">
+          <small>{p.category || p.brand || 'General'}</small>
+          {offerText && <span className="offer-inline-pill">{offerText}</span>}
+        </div>
         <Link className="product-title" to={`/products/${p.slug}`}>
           {p.name}
         </Link>
+        {p.short_description && <p className="product-short-desc">{p.short_description}</p>}
         <div className="price">
           <strong>{money(price)}</strong>
-          {p.discount_price && <del>{money(p.selling_price)}</del>}
+          {p.discount_price && p.discount_price < p.selling_price && <del>{money(p.selling_price)}</del>}
         </div>
         <div className="product-actions">
           <button className="btn btn-primary" disabled={p.stock < 1} onClick={() => add(p)}>
             <ShoppingCart size={16} /> Add to Cart
           </button>
+          <Link className="btn btn-soft" to={`/products/${p.slug}`}>
+            Details
+          </Link>
           <a
             className="btn btn-soft"
             href={`https://wa.me/${cleanWhatsapp(settings.whatsapp)}?text=${encodeURIComponent(
@@ -513,6 +657,7 @@ function ProductCard({
             )}`}
             target="_blank"
             rel="noreferrer"
+            aria-label={`Inquire about ${p.name} on WhatsApp`}
           >
             <Phone size={16} />
           </a>
@@ -661,6 +806,105 @@ function Home({
               .map((p) => (
                 <ProductCard p={p} add={add} settings={settings} key={p.id} />
               ))}
+          </div>
+        </div>
+      </section>
+
+      {products.some((p) => Boolean(getProductOfferLabel(p))) && (
+        <section className="section">
+          <div className="container">
+            <div className="section-head">
+              <div>
+                <span className="eyebrow">Limited-Time Deals</span>
+                <h2>Special Product Offers</h2>
+              </div>
+              <Link to="/products">
+                Explore all offers <ArrowRight size={16} />
+              </Link>
+            </div>
+            <div className="product-grid">
+              {products
+                .filter((p) => Boolean(getProductOfferLabel(p)))
+                .slice(0, 4)
+                .map((p) => (
+                  <ProductCard p={p} add={add} settings={settings} key={`offer-${p.id}`} />
+                ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      <section className="section section-alt">
+        <div className="container">
+          <div className="section-head">
+            <div>
+              <span className="eyebrow">Browse Every Department</span>
+              <h2>Products by Category</h2>
+            </div>
+            <Link to="/products">
+              Open full store <ArrowRight size={16} />
+            </Link>
+          </div>
+          <div className="home-cat-showcases">
+            {categories
+              .filter((c) => !c.parent_id)
+              .map((cat) => {
+                const subIds = categories.filter((s) => s.parent_id === cat.id).map((s) => s.id);
+                const catProducts = products.filter(
+                  (p) => p.category_id === cat.id || subIds.includes(p.category_id || -1)
+                );
+                if (!catProducts.length && !cat.image_url) return null;
+                const coverImg =
+                  cat.image_url || catProducts.find((p) => p.images?.length)?.images?.[0] || FALLBACK_IMG;
+                return (
+                  <div key={cat.id} className="home-cat-showcase panel">
+                    <div className="home-cat-banner">
+                      <Link
+                        to={`/products?category=${encodeURIComponent(cat.slug)}`}
+                        className="home-cat-photo"
+                      >
+                        <img src={coverImg} alt={cat.name} loading="lazy" />
+                      </Link>
+                      <div className="home-cat-meta">
+                        <span className="eyebrow">{catProducts.length} Products Available</span>
+                        <h3>{cat.name}</h3>
+                        <p>
+                          {cat.description ||
+                            `Explore genuine ${cat.name} products with warranty, clear specs, and fast delivery.`}
+                        </p>
+                        <div className="home-cat-actions">
+                          <Link
+                            to={`/products?category=${encodeURIComponent(cat.slug)}`}
+                            className="btn btn-primary btn-sm"
+                          >
+                            View {cat.name} <ArrowRight size={14} />
+                          </Link>
+                          {categories
+                            .filter((s) => s.parent_id === cat.id)
+                            .slice(0, 4)
+                            .map((sub) => (
+                              <Link
+                                key={sub.id}
+                                to={`/products?category=${encodeURIComponent(sub.slug)}`}
+                                className="home-sub-chip"
+                              >
+                                {sub.image_url && <img src={sub.image_url} alt={sub.name} />}
+                                <span>{sub.name}</span>
+                              </Link>
+                            ))}
+                        </div>
+                      </div>
+                    </div>
+                    {catProducts.length > 0 && (
+                      <div className="product-grid home-cat-products">
+                        {catProducts.slice(0, 4).map((p) => (
+                          <ProductCard p={p} add={add} settings={settings} key={p.id} />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
           </div>
         </div>
       </section>
@@ -913,6 +1157,43 @@ function Products({
               </label>
               <span>{filtered.length} products</span>
             </div>
+            {activeCategoryObj && (
+              <div className="category-hero-banner panel">
+                <img
+                  src={
+                    activeCategoryObj.image_url ||
+                    filtered.find((p) => p.images?.length)?.images?.[0] ||
+                    FALLBACK_IMG
+                  }
+                  alt={activeCategoryObj.name}
+                />
+                <div>
+                  <span className="eyebrow">Category Overview</span>
+                  <h2>{activeCategoryObj.name}</h2>
+                  <p>
+                    {activeCategoryObj.description ||
+                      `Browse ${filtered.length} available ${activeCategoryObj.name} items below. Click any product for full specifications, pictures, and ordering options.`}
+                  </p>
+                  {categories.some((s) => s.parent_id === activeCategoryObj.id) && (
+                    <div className="home-sub-chips" style={{ marginTop: 10 }}>
+                      {categories
+                        .filter((s) => s.parent_id === activeCategoryObj.id)
+                        .map((sub) => (
+                          <button
+                            type="button"
+                            key={sub.id}
+                            className="home-sub-chip"
+                            onClick={() => chooseCategory(sub.slug)}
+                          >
+                            {sub.image_url && <img src={sub.image_url} alt={sub.name} />}
+                            <span>{sub.name}</span>
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
             <div className="product-grid store-grid">
               {filtered.map((p) => (
                 <ProductCard p={p} add={add} settings={settings} key={p.id} />
@@ -964,6 +1245,28 @@ function ProductDetail({
   }
   const current = mediaItems[activeMedia] || mediaItems[0];
   const price = p.discount_price || p.selling_price;
+  const offerText = getProductOfferLabel(p);
+  const [copiedShare, setCopiedShare] = useState(false);
+
+  const shareProductOffer = async () => {
+    const text = buildOfferShareText(p, settings.company_name || 'Salman Solar & Electronics');
+    const url = `${window.location.origin}/products/${p.slug}`;
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: `${p.name}${offerText ? ` (${offerText})` : ''}`, text, url });
+        return;
+      } catch {
+        // fallback to clipboard copy below
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedShare(true);
+      setTimeout(() => setCopiedShare(false), 2400);
+    } catch {
+      window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+    }
+  };
 
   return (
     <main>
@@ -1006,7 +1309,12 @@ function ProductDetail({
           <h1>{p.name}</h1>
           <div className="price detail-price">
             <strong>{money(price)}</strong>
-            {p.discount_price && <del>{money(p.selling_price)}</del>}
+            {p.discount_price && p.discount_price < p.selling_price && <del>{money(p.selling_price)}</del>}
+            {offerText && (
+              <span className="offer-inline-pill">
+                <Tag size={13} /> {offerText}
+              </span>
+            )}
           </div>
           <p>{p.description || p.short_description}</p>
           <div className="detail-meta">
@@ -1034,6 +1342,9 @@ function ProductDetail({
             >
               <Phone size={18} /> WhatsApp Inquiry
             </a>
+            <button type="button" className="btn btn-soft btn-lg" onClick={shareProductOffer}>
+              <Share2 size={18} /> {copiedShare ? 'Post Copied!' : 'Share Offer'}
+            </button>
           </div>
           <div className="stock-status">
             <span className={p.stock > 0 ? 'in' : 'out'} />
@@ -1310,7 +1621,7 @@ function InstallationPage({ settings }: { settings: SiteSettings }) {
                   required
                   value={phoneInput}
                   onChange={(e) => setPhoneInput(formatPakPhone(e.target.value))}
-                  placeholder="03XXXXXXXXX or +923229594616"
+                  placeholder="03XXXXXXXXX or +923XXXXXXXXX"
                 />
               </label>
               <label>
@@ -1790,7 +2101,7 @@ function Checkout({
                   required
                   value={phoneInput}
                   onChange={(e) => setPhoneInput(formatPakPhone(e.target.value))}
-                  placeholder="03XXXXXXXXX or +923229594616"
+                  placeholder="03XXXXXXXXX or +923XXXXXXXXX"
                 />
               </label>
               <label>
@@ -1974,7 +2285,7 @@ function SimplePage({ kind, settings }: { kind: string; settings?: SiteSettings 
                     required
                     value={phoneInput}
                     onChange={(e) => setPhoneInput(formatPakPhone(e.target.value))}
-                    placeholder="03XXXXXXXXX or +923229594616"
+                    placeholder="03XXXXXXXXX or +923XXXXXXXXX"
                   />
                 </label>
                 {kind === 'contact' && (
@@ -2029,6 +2340,9 @@ function AdminLogin({ settings }: { settings: SiteSettings }) {
         body: JSON.stringify({ email: f.get('email'), password: f.get('password') })
       });
       localStorage.setItem('admin_token', r.token);
+      if (r.refresh_token) {
+        localStorage.setItem('admin_refresh_token', r.refresh_token);
+      }
       if (r.user) {
         localStorage.setItem('admin_user', JSON.stringify(r.user));
       }
@@ -2206,8 +2520,7 @@ function Admin({
 
   const logout = async () => {
     const token = localStorage.getItem('admin_token');
-    localStorage.removeItem('admin_token');
-    localStorage.removeItem('admin_user');
+    clearAdminSession();
     if (token) {
       fetch('/api/auth/logout', {
         method: 'POST',
@@ -3028,6 +3341,14 @@ function AdminProducts({
   const [prodError, setProdError] = useState('');
   const [prodSaving, setProdSaving] = useState(false);
 
+  const [sellingPriceInput, setSellingPriceInput] = useState<string>('0');
+  const [discountPriceInput, setDiscountPriceInput] = useState<string>('');
+  const [offerPercentInput, setOfferPercentInput] = useState<string>('0');
+  const [offerLabelInput, setOfferLabelInput] = useState<string>('');
+  const [sharingProduct, setSharingProduct] = useState<Product | null>(null);
+  const [sharePostText, setSharePostText] = useState('');
+  const [shareCopied, setShareCopied] = useState(false);
+
   // Quick Add Stock directly from Products list
   const [restocking, setRestocking] = useState<Product | null>(null);
   const [restockQty, setRestockQty] = useState(5);
@@ -3068,13 +3389,19 @@ function AdminProducts({
     setVideos([]);
     setImageUrlInput('');
     setVideoUrlInput('');
+    setSellingPriceInput('0');
+    setDiscountPriceInput('');
+    setOfferPercentInput('0');
+    setOfferLabelInput('');
     setEditing({
       category_id: typeof selectedCat === 'number' ? selectedCat : categories[0]?.id ?? null,
       published: 1,
       featured: 0,
       best_selling: 0,
       stock: 0,
-      min_stock: 5
+      min_stock: 5,
+      offer_percent: 0,
+      offer_label: ''
     });
   };
 
@@ -3084,7 +3411,37 @@ function AdminProducts({
     setVideos(p.videos || []);
     setImageUrlInput('');
     setVideoUrlInput('');
+    const inferredPct =
+      Number(p.offer_percent || 0) ||
+      (p.selling_price > 0 && p.discount_price && p.discount_price < p.selling_price
+        ? Math.round(((p.selling_price - p.discount_price) / p.selling_price) * 100)
+        : 0);
+    setSellingPriceInput(String(p.selling_price ?? 0));
+    setDiscountPriceInput(p.discount_price !== null && p.discount_price !== undefined ? String(p.discount_price) : '');
+    setOfferPercentInput(String(inferredPct || 0));
+    setOfferLabelInput(p.offer_label || (inferredPct > 0 ? `${inferredPct}% OFF` : ''));
     setEditing(p);
+  };
+
+  const applyOfferPercent = (pctVal: string) => {
+    const cleanNum = Math.max(0, Math.min(95, Number(pctVal || 0)));
+    setOfferPercentInput(String(cleanNum));
+    const sell = Number(sellingPriceInput || 0);
+    if (cleanNum > 0) {
+      if (sell > 0) {
+        setDiscountPriceInput(String(Math.round(sell * (1 - cleanNum / 100))));
+      }
+      setOfferLabelInput(`${cleanNum}% OFF`);
+    } else {
+      setDiscountPriceInput('');
+      setOfferLabelInput('');
+    }
+  };
+
+  const openShareOfferModal = (p: Product) => {
+    setSharingProduct(p);
+    setSharePostText(buildOfferShareText(p));
+    setShareCopied(false);
   };
 
   const setSlotImage = (slotIdx: number, url: string) => {
@@ -3174,9 +3531,11 @@ function AdminProducts({
       model: f.get('model'),
       sku: f.get('sku'),
       warranty: f.get('warranty'),
-      selling_price: Number(f.get('selling_price')),
+      selling_price: Number(sellingPriceInput || f.get('selling_price') || 0),
       purchase_price: Number(f.get('purchase_price') || 0),
-      discount_price: f.get('discount_price') ? Number(f.get('discount_price')) : null,
+      discount_price: discountPriceInput.trim() ? Number(discountPriceInput) : null,
+      offer_percent: Math.max(0, Math.min(95, Number(offerPercentInput || 0))),
+      offer_label: offerLabelInput.trim(),
       stock: Number(f.get('stock') || 0),
       min_stock: Number(f.get('min_stock') || 5),
       category_id: f.get('category_id') ? Number(f.get('category_id')) : null,
@@ -3693,17 +4052,61 @@ function AdminProducts({
                     name="selling_price"
                     type="number"
                     step="any"
-                    defaultValue={editing.selling_price ?? 0}
+                    value={sellingPriceInput}
+                    onChange={(e) => {
+                      const nextSell = e.target.value;
+                      setSellingPriceInput(nextSell);
+                      const pct = Number(offerPercentInput || 0);
+                      const sellNum = Number(nextSell || 0);
+                      if (pct > 0 && sellNum > 0) {
+                        setDiscountPriceInput(String(Math.round(sellNum * (1 - pct / 100))));
+                      }
+                    }}
                     required
                   />
                 </label>
                 <label>
-                  Discount Price (Rs, optional)
+                  Offer Discount (%)
+                  <div className="offer-percent-row">
+                    <input
+                      name="offer_percent"
+                      type="number"
+                      min={0}
+                      max={95}
+                      value={offerPercentInput}
+                      onChange={(e) => applyOfferPercent(e.target.value)}
+                    />
+                    <div className="offer-presets">
+                      {[10, 15, 20, 0].map((pct) => (
+                        <button
+                          type="button"
+                          key={pct}
+                          className={`btn btn-sm ${Number(offerPercentInput) === pct && pct > 0 ? 'btn-primary' : 'btn-soft'}`}
+                          onClick={() => applyOfferPercent(String(pct))}
+                        >
+                          {pct === 0 ? 'Clear' : `${pct}%`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </label>
+                <label>
+                  Offer Badge Label (Editable)
+                  <input
+                    name="offer_label"
+                    value={offerLabelInput}
+                    onChange={(e) => setOfferLabelInput(e.target.value)}
+                    placeholder="e.g. 10% OFF or Eid Offer"
+                  />
+                </label>
+                <label>
+                  Offer / Discount Price (Rs, optional)
                   <input
                     name="discount_price"
                     type="number"
                     step="any"
-                    defaultValue={editing.discount_price ?? ''}
+                    value={discountPriceInput}
+                    onChange={(e) => setDiscountPriceInput(e.target.value)}
                   />
                 </label>
                 <label>
@@ -3965,6 +4368,100 @@ function AdminProducts({
             </form>
           )}
 
+          {sharingProduct && (
+            <div className="panel offer-share-panel">
+              <div className="admin-form-head">
+                <h3>
+                  <Share2 size={16} /> Share Offer Post: {sharingProduct.name}
+                </h3>
+                <button
+                  type="button"
+                  className="icon-mini"
+                  onClick={() => setSharingProduct(null)}
+                  aria-label="Close"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="offer-share-grid">
+                <div className="offer-share-preview">
+                  <div className="offer-share-img-wrap">
+                    <img
+                      src={sharingProduct.images?.[0] || FALLBACK_IMG}
+                      alt={sharingProduct.name}
+                    />
+                    {getProductOfferLabel(sharingProduct) && (
+                      <span className="offer-tag">
+                        <Tag size={11} /> {getProductOfferLabel(sharingProduct)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="offer-share-card-body">
+                    <small>{sharingProduct.category || sharingProduct.brand || 'Offer Post'}</small>
+                    <strong>{sharingProduct.name}</strong>
+                    <div className="price">
+                      <strong>
+                        {money(sharingProduct.discount_price || sharingProduct.selling_price)}
+                      </strong>
+                      {sharingProduct.discount_price &&
+                        sharingProduct.discount_price < sharingProduct.selling_price && (
+                          <del>{money(sharingProduct.selling_price)}</del>
+                        )}
+                    </div>
+                  </div>
+                </div>
+                <div className="offer-share-composer">
+                  <label>
+                    Post Caption (Editable before sharing)
+                    <textarea
+                      rows={7}
+                      value={sharePostText}
+                      onChange={(e) => setSharePostText(e.target.value)}
+                    />
+                  </label>
+                  <div className="admin-head-actions" style={{ flexWrap: 'wrap', marginTop: 10 }}>
+                    <a
+                      className="btn btn-whatsapp btn-sm"
+                      target="_blank"
+                      rel="noreferrer"
+                      href={`https://wa.me/?text=${encodeURIComponent(sharePostText)}`}
+                    >
+                      <Share2 size={14} /> Share on WhatsApp
+                    </a>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(sharePostText).catch(() => {});
+                        setShareCopied(true);
+                        onNotify?.('Offer post copied to clipboard!');
+                      }}
+                    >
+                      <Copy size={14} /> {shareCopied ? 'Copied!' : 'Copy Post'}
+                    </button>
+                    {typeof navigator !== 'undefined' && 'share' in navigator && (
+                      <button
+                        type="button"
+                        className="btn btn-soft btn-sm"
+                        onClick={() =>
+                          navigator
+                            .share({
+                              title: sharingProduct.name,
+                              text: sharePostText,
+                              url: `${window.location.origin}/products/${sharingProduct.slug}`
+                            })
+                            .catch(() => {})
+                        }
+                      >
+                        <Share2 size={14} /> More Apps
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="panel table-wrap">
             <div className="table-toolbar">
               <label className="search-box">
@@ -4005,7 +4502,14 @@ function AdminProducts({
                       </div>
                     </td>
                     <td>{p.category || 'Uncategorized'}</td>
-                    <td>{money(p.discount_price || p.selling_price)}</td>
+                    <td>
+                      <strong>{money(p.discount_price || p.selling_price)}</strong>
+                      {getProductOfferLabel(p) && (
+                        <span className="offer-inline-pill" style={{ display: 'inline-flex', marginTop: 4 }}>
+                          {getProductOfferLabel(p)}
+                        </span>
+                      )}
+                    </td>
                     <td>
                       <span
                         className={`stock-pill ${
@@ -4025,6 +4529,13 @@ function AdminProducts({
                       <span className="status">{p.published ? 'Published' : 'Hidden'}</span>
                     </td>
                     <td className="row-actions">
+                      <button
+                        type="button"
+                        className="btn btn-soft btn-sm"
+                        onClick={() => openShareOfferModal(p)}
+                      >
+                        <Share2 size={13} /> Share
+                      </button>
                       <button
                         type="button"
                         className="btn btn-soft btn-sm"
@@ -6120,8 +6631,10 @@ function AdminSales({
 
 function AdminPayments({ onNotify }: { onNotify?: AdminNotify }) {
   const [sales, setSales] = useState<any[]>([]);
+  const [orders, setOrders] = useState<any[]>([]);
+  const [customers, setCustomers] = useState<any[]>([]);
   const [payments, setPayments] = useState<any[]>([]);
-  const [selectedSaleId, setSelectedSaleId] = useState<string>('');
+  const [selectedTarget, setSelectedTarget] = useState<string>('');
   const [amount, setAmount] = useState<string>('');
   const [method, setMethod] = useState<string>('Cash');
   const [paymentDate, setPaymentDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
@@ -6144,34 +6657,55 @@ function AdminPayments({ onNotify }: { onNotify?: AdminNotify }) {
     if (toDate) payParams.set('to', toDate);
     const qs = payParams.toString();
 
-    const [saleRows, paymentRows] = await Promise.all([
+    const [saleRows, orderRows, customerRows, paymentRows] = await Promise.all([
       api('/api/admin/sales').catch(() => []),
+      api('/api/admin/orders').catch(() => []),
+      api('/api/admin/customers').catch(() => []),
       api(`/api/admin/payments${qs ? `?${qs}` : ''}`).catch(() => [])
     ]);
-    setSales(saleRows || []);
-    setPayments(paymentRows || []);
+    setSales(Array.isArray(saleRows) ? saleRows : []);
+    setOrders(Array.isArray(orderRows) ? orderRows : []);
+    setCustomers(Array.isArray(customerRows) ? customerRows : []);
+    setPayments(Array.isArray(paymentRows) ? paymentRows : []);
   }, [search, methodFilter, fromDate, toDate]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
-  const selectedSale = useMemo(
-    () => sales.find((s) => String(s.id) === selectedSaleId) || null,
-    [sales, selectedSaleId]
-  );
+  const parsedTarget = useMemo(() => {
+    if (!selectedTarget) return null;
+    if (selectedTarget === 'walkin') {
+      return { kind: 'walkin' as const, label: 'Walk-in / General Payment', row: null as any };
+    }
+    const [kind, rawId] = selectedTarget.split(':');
+    if (kind === 'sale') {
+      const row = sales.find((s) => String(s.id) === rawId) || null;
+      return row ? { kind: 'sale' as const, label: row.sale_number, row } : null;
+    }
+    if (kind === 'order') {
+      const row = orders.find((o) => String(o.id) === rawId) || null;
+      return row ? { kind: 'order' as const, label: row.order_number || `ORD-${row.id}`, row } : null;
+    }
+    if (kind === 'customer') {
+      const row = customers.find((c) => String(c.id) === rawId) || null;
+      return row ? { kind: 'customer' as const, label: row.name, row } : null;
+    }
+    return null;
+  }, [selectedTarget, sales, orders, customers]);
 
   const totals = useMemo(() => {
-    const invoiced = sales.reduce((sum, s) => sum + Number(s.total || 0), 0);
-    const paid = sales.reduce((sum, s) => sum + Number(s.paid_amount || 0), 0);
-    const remaining = sales.reduce((sum, s) => sum + Number(s.remaining_balance || 0), 0);
-    return { invoiced, paid, remaining };
-  }, [sales]);
+    const bills = [...sales, ...orders];
+    const invoiced = bills.reduce((sum, b) => sum + Number(b.total || 0), 0);
+    const paidFromPayments = payments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const remaining = bills.reduce((sum, b) => sum + Number(b.remaining_balance ?? b.total ?? 0), 0);
+    return { invoiced, paid: paidFromPayments, remaining };
+  }, [sales, orders, payments]);
 
   const submitPayment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedSale) {
-      setError('Please select a sales invoice.');
+    if (!parsedTarget) {
+      setError('Please select a sales invoice, website order, or customer.');
       return;
     }
     const amt = Number(amount || 0);
@@ -6179,8 +6713,15 @@ function AdminPayments({ onNotify }: { onNotify?: AdminNotify }) {
       setError('Enter a payment amount greater than 0.');
       return;
     }
-    if (amt > Number(selectedSale.remaining_balance || 0) + 0.01) {
-      setError(`Amount cannot exceed remaining balance (${money(selectedSale.remaining_balance)}).`);
+    if (
+      (parsedTarget.kind === 'sale' || parsedTarget.kind === 'order') &&
+      amt > Number(parsedTarget.row.remaining_balance ?? parsedTarget.row.total ?? 0) + 0.01
+    ) {
+      setError(
+        `Amount cannot exceed remaining balance (${money(
+          parsedTarget.row.remaining_balance ?? parsedTarget.row.total
+        )}).`
+      );
       return;
     }
 
@@ -6188,24 +6729,35 @@ function AdminPayments({ onNotify }: { onNotify?: AdminNotify }) {
     setError('');
     setMsg('');
     try {
+      const payload: Record<string, any> = {
+        amount: amt,
+        method,
+        payment_date: paymentDate,
+        reference: reference.trim(),
+        notes: notes.trim()
+      };
+      if (parsedTarget.kind === 'sale') {
+        payload.sale_id = parsedTarget.row.id;
+        payload.customer_id = parsedTarget.row.customer_id || null;
+      } else if (parsedTarget.kind === 'order') {
+        payload.order_id = parsedTarget.row.id;
+        payload.customer_id = parsedTarget.row.customer_id || null;
+      } else if (parsedTarget.kind === 'customer') {
+        payload.customer_id = parsedTarget.row.id;
+      }
+
       const res = await api('/api/admin/payments', {
         method: 'POST',
-        body: JSON.stringify({
-          sale_id: selectedSale.id,
-          customer_id: selectedSale.customer_id,
-          amount: amt,
-          method,
-          payment_date: paymentDate,
-          reference: reference.trim(),
-          notes: notes.trim()
-        })
+        body: JSON.stringify(payload)
       });
       setMsg(
-        `Recorded ${money(amt)} (${method}) for ${selectedSale.sale_number}. Remaining balance: ${money(
-          res.remaining_balance ?? 0
-        )}.`
+        parsedTarget.kind === 'sale' || parsedTarget.kind === 'order'
+          ? `Recorded ${money(amt)} (${method}) for ${parsedTarget.label}. Remaining balance: ${money(
+              res.remaining_balance ?? 0
+            )}.`
+          : `Recorded ${money(amt)} (${method}) for ${parsedTarget.label}.`
       );
-      onNotify?.(`Payment recorded for ${selectedSale.sale_number}!`);
+      onNotify?.(`Payment recorded for ${parsedTarget.label}!`);
       setAmount('');
       setReference('');
       setNotes('');
@@ -6222,13 +6774,13 @@ function AdminPayments({ onNotify }: { onNotify?: AdminNotify }) {
       <div className="admin-heading">
         <div>
           <h1>Payment Management</h1>
-          <p>Record partial or full customer payments against sales invoices and track balances</p>
+          <p>Record partial or full payments for sales invoices, website orders, or customers</p>
         </div>
       </div>
 
       <div className="stats-grid" style={{ marginBottom: 18 }}>
         <div className="panel stat-card">
-          <small>Total Sales Invoiced</small>
+          <small>Total Invoices &amp; Orders</small>
           <strong>{money(totals.invoiced)}</strong>
         </div>
         <div className="panel stat-card">
@@ -6251,28 +6803,61 @@ function AdminPayments({ onNotify }: { onNotify?: AdminNotify }) {
         <h3 style={{ marginTop: 0 }}>Record Customer Payment</h3>
         <div className="form-grid">
           <label>
-            Sales Invoice
+            Invoice / Order / Customer
             <select
-              value={selectedSaleId}
+              value={selectedTarget}
               onChange={(e) => {
-                setSelectedSaleId(e.target.value);
+                const val = e.target.value;
+                setSelectedTarget(val);
                 setError('');
-                const found = sales.find((s) => String(s.id) === e.target.value);
-                if (found && Number(found.remaining_balance || 0) > 0) {
-                  setAmount(String(found.remaining_balance));
-                } else {
-                  setAmount('');
-                }
+                const [kind, rawId] = val.split(':');
+                const found =
+                  kind === 'sale'
+                    ? sales.find((s) => String(s.id) === rawId)
+                    : kind === 'order'
+                      ? orders.find((o) => String(o.id) === rawId)
+                      : null;
+                const rem = found ? Number(found.remaining_balance ?? found.total ?? 0) : 0;
+                setAmount(rem > 0 ? String(rem) : '');
               }}
               required
             >
-              <option value="">Select sales invoice...</option>
-              {sales.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.sale_number} · {s.customer_name || 'Walk-in'} · Total: {money(s.total)} ·
-                  Remaining: {money(s.remaining_balance)} ({s.payment_status})
-                </option>
-              ))}
+              <option value="">Select invoice, website order, or customer...</option>
+              {sales.length > 0 && (
+                <optgroup label="Sales Invoices">
+                  {sales.map((s) => (
+                    <option key={`sale-${s.id}`} value={`sale:${s.id}`}>
+                      {s.sale_number} · {s.customer_name || 'Walk-in'} · Total: {money(s.total)} ·
+                      Remaining: {money(s.remaining_balance)} ({s.payment_status})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {orders.length > 0 && (
+                <optgroup label="Website Orders">
+                  {orders.map((o) => {
+                    const rem = Number(o.remaining_balance ?? o.total ?? 0);
+                    return (
+                      <option key={`order-${o.id}`} value={`order:${o.id}`}>
+                        {o.order_number || `ORD-${o.id}`} · {o.customer_name || 'Customer'} · Total:{' '}
+                        {money(o.total)} · Remaining: {money(rem)} ({o.status})
+                      </option>
+                    );
+                  })}
+                </optgroup>
+              )}
+              {customers.length > 0 && (
+                <optgroup label="Direct Customer Payment">
+                  {customers.map((c) => (
+                    <option key={`cust-${c.id}`} value={`customer:${c.id}`}>
+                      {c.name} {c.phone ? `(${c.phone})` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="Other">
+                <option value="walkin">Walk-in / General Receipt</option>
+              </optgroup>
             </select>
           </label>
           <label>
@@ -6326,50 +6911,72 @@ function AdminPayments({ onNotify }: { onNotify?: AdminNotify }) {
           </label>
         </div>
 
-        {selectedSale && (
+        {parsedTarget && (parsedTarget.kind === 'sale' || parsedTarget.kind === 'order') && (
           <div className="order-transcript" style={{ width: '100%', marginTop: 12 }}>
             <div>
-              <span>Invoice Total</span>
-              <strong>{money(selectedSale.total)}</strong>
+              <span>{parsedTarget.kind === 'sale' ? 'Invoice Total' : 'Order Total'}</span>
+              <strong>{money(parsedTarget.row.total)}</strong>
             </div>
             <div>
               <span>Paid So Far</span>
-              <strong>{money(selectedSale.paid_amount)}</strong>
+              <strong>{money(parsedTarget.row.paid_amount || 0)}</strong>
             </div>
             <div>
               <span>Remaining Balance</span>
-              <strong style={{ color: Number(selectedSale.remaining_balance) > 0 ? '#b83232' : 'var(--green)' }}>
-                {money(selectedSale.remaining_balance)}
+              <strong
+                style={{
+                  color: Number(parsedTarget.row.remaining_balance ?? parsedTarget.row.total) > 0
+                    ? '#b83232'
+                    : 'var(--green)'
+                }}
+              >
+                {money(parsedTarget.row.remaining_balance ?? parsedTarget.row.total)}
               </strong>
             </div>
           </div>
         )}
 
         <div className="admin-head-actions" style={{ marginTop: 14, flexWrap: 'wrap' }}>
-          {selectedSale && Number(selectedSale.remaining_balance) > 0 && (
-            <>
-              <button
-                type="button"
-                className="btn btn-soft btn-sm"
-                onClick={() => setAmount(String(selectedSale.remaining_balance))}
-              >
-                Full Balance ({money(selectedSale.remaining_balance)})
-              </button>
-              <button
-                type="button"
-                className="btn btn-soft btn-sm"
-                onClick={() =>
-                  setAmount(String(Math.max(1, Math.round(Number(selectedSale.remaining_balance) / 2))))
-                }
-              >
-                50% Partial
-              </button>
-            </>
-          )}
+          {parsedTarget &&
+            (parsedTarget.kind === 'sale' || parsedTarget.kind === 'order') &&
+            Number(parsedTarget.row.remaining_balance ?? parsedTarget.row.total ?? 0) > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-soft btn-sm"
+                  onClick={() =>
+                    setAmount(String(parsedTarget.row.remaining_balance ?? parsedTarget.row.total))
+                  }
+                >
+                  Full Balance ({money(parsedTarget.row.remaining_balance ?? parsedTarget.row.total)})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-soft btn-sm"
+                  onClick={() =>
+                    setAmount(
+                      String(
+                        Math.max(
+                          1,
+                          Math.round(Number(parsedTarget.row.remaining_balance ?? parsedTarget.row.total) / 2)
+                        )
+                      )
+                    )
+                  }
+                >
+                  50% Partial
+                </button>
+              </>
+            )}
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={submitting || !selectedSale || Number(selectedSale.remaining_balance || 0) <= 0}
+            disabled={
+              submitting ||
+              !parsedTarget ||
+              ((parsedTarget.kind === 'sale' || parsedTarget.kind === 'order') &&
+                Number(parsedTarget.row.remaining_balance ?? parsedTarget.row.total ?? 0) <= 0)
+            }
           >
             {submitting ? 'Recording...' : 'Record Payment'}
           </button>
@@ -6440,7 +7047,7 @@ function AdminPayments({ onNotify }: { onNotify?: AdminNotify }) {
                 <td>{p.method}</td>
                 <td>{p.reference || '-'}</td>
                 <td><strong style={{ color: 'var(--green)' }}>{money(p.amount)}</strong></td>
-                <td>{p.sale_total !== null ? money(p.sale_total) : '-'}</td>
+                <td>{p.sale_total !== null && p.sale_total !== undefined ? money(p.sale_total) : p.order_total !== null && p.order_total !== undefined ? money(p.order_total) : '-'}</td>
                 <td>{money(p.remaining_balance || 0)}</td>
                 <td>
                   <span
@@ -6800,20 +7407,27 @@ function AdminSettings({
         currency: s.currency || 'PKR',
         delivery: s.delivery || '500'
       });
-    });
+    }).catch((err: any) => setErrMsg(err?.message || 'Unable to load settings'));
   }, []);
 
   const updateField = (key: keyof SiteSettings, val: string) =>
     setForm((prev) => ({ ...prev, [key]: val }));
+
+  const validLogoUrl =
+    !!form.logo_url && /^(https?:\/\/|\/|data:)/i.test(String(form.logo_url).trim());
 
   const uploadLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || !files.length) return;
     setUploadingLogo(true);
     setErrMsg('');
+    setSavedMsg('');
     try {
       const uploaded = await uploadMediaFiles(files, 'branding');
-      if (uploaded[0]?.url) updateField('logo_url', uploaded[0].url);
+      if (uploaded[0]?.url) {
+        updateField('logo_url', uploaded[0].url);
+        setSavedMsg('Logo uploaded! Click Save Settings & Profile to apply it across the website.');
+      }
     } catch (err: any) {
       setErrMsg(err.message || 'Logo upload failed');
     } finally {
@@ -6828,11 +7442,28 @@ function AdminSettings({
     setSavedMsg('');
     setErrMsg('');
     try {
-      await api('/api/settings', {
+      const cleanLogo = validLogoUrl ? String(form.logo_url || '').trim() : '';
+      const payload = { ...form, logo_url: cleanLogo };
+      const updated = await api('/api/settings', {
         method: 'PUT',
-        body: JSON.stringify(form)
+        body: JSON.stringify(payload)
       });
-      onSaved();
+      if (updated && typeof updated === 'object' && 'company_name' in updated) {
+        setForm({
+          company_name: updated.company_name || '',
+          tagline: updated.tagline || 'Solar & Electronics',
+          owner_name: updated.owner_name || '',
+          logo_url: updated.logo_url || '',
+          public_url: updated.public_url || '',
+          phone: updated.phone || '',
+          whatsapp: updated.whatsapp || '',
+          email: updated.email || '',
+          address: updated.address || '',
+          currency: updated.currency || 'PKR',
+          delivery: updated.delivery || '500'
+        });
+      }
+      await Promise.resolve(onSaved());
       setSavedMsg('Your profile info has been changed. Returning...');
       onNotify?.('Your profile info has been changed.', { returnToMain: true });
     } catch (err: any) {
@@ -6875,8 +7506,8 @@ function AdminSettings({
         <div className="media-box logo-settings-box">
           <div className="media-box-head">
             <div className="logo-preview-row">
-              <span className={`brand-mark ${form.logo_url ? 'has-logo' : ''}`}>
-                {form.logo_url ? (
+              <span className={`brand-mark ${validLogoUrl ? 'has-logo' : ''}`}>
+                {validLogoUrl ? (
                   <img src={form.logo_url} alt="Website logo" className="brand-logo-img" />
                 ) : (
                   <Sun size={24} />
@@ -7705,7 +8336,7 @@ function AdminInventory({
               </form>
             )}
 
-            <div className="panel table-wrap">
+          <div className="panel table-wrap">
               <div className="table-toolbar">
                 <label className="search-box">
                   <Search size={16} />
@@ -7885,15 +8516,32 @@ function AdminBackup({
     }
   };
 
-  const downloadAuthenticated = async (endpoint: string, filename: string, label: string) => {
+  const downloadAuthenticated = async (
+    endpoint: string,
+    filename: string,
+    label: string,
+    retryAuth = true
+  ) => {
     setBusy(true);
     setMsg('');
     setErr('');
     try {
       const token = localStorage.getItem('admin_token');
-      const res = await fetch(endpoint, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {}
-      });
+      let res: Response;
+      try {
+        res = await fetch(endpoint, {
+          cache: 'no-store',
+          headers: token ? { Authorization: `Bearer ${token}` } : {}
+        });
+      } catch {
+        throw new Error('Could not reach the backup endpoint. Please check your connection and try again.');
+      }
+      if (res.status === 401 && retryAuth) {
+        const refreshed = await refreshAdminSession();
+        if (refreshed) {
+          return downloadAuthenticated(endpoint, filename, label, false);
+        }
+      }
       if (!res.ok) {
         const body = await res.json().catch(() => ({ message: `Download failed (${res.status})` }));
         throw new Error(body.message || 'Download failed');
@@ -9082,19 +9730,21 @@ export default function App() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [settings, setSettings] = useState<SiteSettings>({});
 
-  const loadPublicData = useCallback(() => {
-    fetch('/api/products')
-      .then((r) => r.json())
-      .then(setProducts)
-      .catch(() => setProducts([]));
-    fetch('/api/categories')
-      .then((r) => r.json())
-      .then(setCategories)
-      .catch(() => setCategories([]));
-    fetch('/api/settings')
-      .then((r) => r.json())
-      .then(setSettings)
-      .catch(() => setSettings({}));
+  const loadPublicData = useCallback(async () => {
+    const [prods, cats, sett] = await Promise.all([
+      fetch('/api/products', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : []))
+        .catch(() => []),
+      fetch('/api/categories', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : []))
+        .catch(() => []),
+      fetch('/api/settings', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : {}))
+        .catch(() => ({}))
+    ]);
+    setProducts(Array.isArray(prods) ? prods : []);
+    setCategories(Array.isArray(cats) ? cats : []);
+    setSettings(sett && typeof sett === 'object' ? sett : {});
   }, []);
 
   useEffect(() => {
