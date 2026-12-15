@@ -19,8 +19,8 @@ INSERT INTO public.settings ("key", "value") VALUES
   ('public_url', ''),
   ('whatsapp', '+923052617230'),
   ('phone', '03052617230'),
-  ('email', 'sales@salmanelectronics.pk'),
-  ('address', 'Main Market, Pakistan'),
+  ('email', 'salmansolarandelectronics@gmail.com'),
+  ('address', 'Pashat Bazar, Tehsile Salarazi, Distric Bajaur'),
   ('currency', 'PKR'),
   ('tax', '0'),
   ('delivery', '500')

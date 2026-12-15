@@ -532,8 +532,12 @@ function Footer({ settings }: { settings: SiteSettings }) {
           >
             WhatsApp: {settings.phone || '03052617230'}
           </a>
-          <p>{settings.email || 'sales@salmanelectronics.pk'}</p>
-          <p>{settings.address || 'Main Market, Pakistan'}</p>
+          <p>
+            <a href={`mailto:${settings.email || 'salmansolarandelectronics@gmail.com'}`}>
+              {settings.email || 'salmansolarandelectronics@gmail.com'}
+            </a>
+          </p>
+          <p>{settings.address || 'Pashat Bazar, Tehsile Salarazi, Distric Bajaur'}</p>
         </div>
       </div>
       <div className="container copyright">
@@ -680,7 +684,7 @@ function Home({
   const heroPhone = settings.phone || '03052617230';
   const heroPhoneHref = `tel:${cleanTel(heroPhone)}`;
   const heroEmail = settings.email || 'salmansolarandelectronics@gmail.com';
-  const heroAddress = settings.address || 'Pashat Tehsil Salarzai, Bajaur';
+  const heroAddress = settings.address || 'Pashat Bazar, Tehsile Salarazi, Distric Bajaur';
 
   return (
     <>
@@ -2087,7 +2091,7 @@ function Checkout({
             <div><span>Date &amp; Time</span><strong>{now.toLocaleDateString()} · {now.toLocaleTimeString()}</strong></div>
             <div><span>Total Bill</span><strong>{money(done.total)}</strong></div>
             <div><span>Shop Phone</span><strong>{settings.phone || '03052617230'}</strong></div>
-            <div><span>Shop Email</span><strong>{settings.email || 'sales@salmanelectronics.pk'}</strong></div>
+            <div><span>Shop Email</span><strong>{settings.email || 'salmansolarandelectronics@gmail.com'}</strong></div>
           </div>
           <Link className="btn btn-primary" to="/" style={{ marginTop: 18 }}>
             Back to Home
@@ -2253,8 +2257,8 @@ function SimplePage({ kind, settings }: { kind: string; settings?: SiteSettings 
                     {settings?.phone || '03052617230'}
                   </strong>
                   <div style={{ fontSize: 13, color: '#475569', marginTop: 2 }}>
-                    {settings?.address || 'Main Market, Pakistan'} ·{' '}
-                    {settings?.email || 'sales@salmanelectronics.pk'}
+                    {settings?.address || 'Pashat Bazar, Tehsile Salarazi, Distric Bajaur'} ·{' '}
+                    {settings?.email || 'salmansolarandelectronics@gmail.com'}
                   </div>
                 </div>
                 <a className="btn btn-primary" href={`tel:${cleanTel(settings?.phone)}`}>
@@ -5771,7 +5775,7 @@ function AdminQR({ settings }: { settings: SiteSettings }) {
           <div className="qr-poster-footer">
             <span>{settings.phone || '03052617230'}</span>
             <span>·</span>
-            <span>{settings.address || 'Main Market, Pakistan'}</span>
+            <span>{settings.address || 'Pashat Bazar, Tehsile Salarazi, Distric Bajaur'}</span>
           </div>
         </div>
       </div>
@@ -6259,7 +6263,7 @@ function AdminSales({
               <strong>{settings.company_name || 'Salman Solar & Electronics'}</strong>
               {settings.tagline && <small>{settings.tagline}</small>}
               <small>
-                Phone: {settings.phone || '03052617230'} · Email: {settings.email || 'sales@salmanelectronics.pk'}
+                Phone: {settings.phone || '03052617230'} · Email: {settings.email || 'salmansolarandelectronics@gmail.com'}
               </small>
               {settings.address && <small>{settings.address}</small>}
             </div>
@@ -7847,7 +7851,7 @@ function AdminPOS({
               {settings.tagline && <small>{settings.tagline}</small>}
               <small>
                 Shop Phone: {settings.phone || '03052617230'} · Email:{' '}
-                {settings.email || 'sales@salmanelectronics.pk'}
+                {settings.email || 'salmansolarandelectronics@gmail.com'}
               </small>
               {settings.address && <small>{settings.address}</small>}
             </div>
@@ -7910,7 +7914,7 @@ function AdminPOS({
             </div>
             <div className="pos-receipt-footer">
               Thank you for your business! For support call {settings.phone || '03052617230'} or
-              email {settings.email || 'sales@salmanelectronics.pk'}.
+              email {settings.email || 'salmansolarandelectronics@gmail.com'}.
             </div>
           </div>
         </div>
