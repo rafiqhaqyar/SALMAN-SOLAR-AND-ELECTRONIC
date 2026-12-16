@@ -91,6 +91,7 @@ type Product = {
   short_description: string;
   description: string;
   specifications: string;
+  extra_info?: string;
   purchase_price: number;
   selling_price: number;
   discount_price: number | null;
@@ -1427,6 +1428,12 @@ function ProductDetail({
                 <strong>{line.split(':').slice(1).join(':').trim() || line}</strong>
               </div>
             ))}
+          {p.extra_info && p.extra_info.trim() && (
+            <div className="product-extra-info">
+              <h3>Extra Product Information</h3>
+              <p>{p.extra_info}</p>
+            </div>
+          )}
         </div>
       </div>
     </main>
@@ -3499,6 +3506,7 @@ function AdminProducts({
   const [prodError, setProdError] = useState('');
   const [prodSaving, setProdSaving] = useState(false);
 
+  const [purchasePriceInput, setPurchasePriceInput] = useState<string>('0');
   const [sellingPriceInput, setSellingPriceInput] = useState<string>('0');
   const [discountPriceInput, setDiscountPriceInput] = useState<string>('');
   const [offerPercentInput, setOfferPercentInput] = useState<string>('0');
@@ -3547,6 +3555,7 @@ function AdminProducts({
     setVideos([]);
     setImageUrlInput('');
     setVideoUrlInput('');
+    setPurchasePriceInput('0');
     setSellingPriceInput('0');
     setDiscountPriceInput('');
     setOfferPercentInput('0');
@@ -3574,6 +3583,7 @@ function AdminProducts({
       (p.selling_price > 0 && p.discount_price && p.discount_price < p.selling_price
         ? Math.round(((p.selling_price - p.discount_price) / p.selling_price) * 100)
         : 0);
+    setPurchasePriceInput(String(p.purchase_price ?? 0));
     setSellingPriceInput(String(p.selling_price ?? 0));
     setDiscountPriceInput(p.discount_price !== null && p.discount_price !== undefined ? String(p.discount_price) : '');
     setOfferPercentInput(String(inferredPct || 0));
@@ -3690,7 +3700,7 @@ function AdminProducts({
       sku: f.get('sku'),
       warranty: f.get('warranty'),
       selling_price: Number(sellingPriceInput || f.get('selling_price') || 0),
-      purchase_price: Number(f.get('purchase_price') || 0),
+      purchase_price: Number(purchasePriceInput || f.get('purchase_price') || 0),
       discount_price: discountPriceInput.trim() ? Number(discountPriceInput) : null,
       offer_percent: Math.max(0, Math.min(95, Number(offerPercentInput || 0))),
       offer_label: offerLabelInput.trim(),
@@ -3700,6 +3710,7 @@ function AdminProducts({
       short_description: f.get('short_description'),
       description: f.get('description'),
       specifications: f.get('specifications'),
+      extra_info: f.get('extra_info'),
       images: images.map((u) => u.trim()).filter(Boolean).slice(0, 3),
       videos,
       published: f.get('published') === 'on',
@@ -4200,8 +4211,11 @@ function AdminProducts({
                   <input
                     name="purchase_price"
                     type="number"
+                    min={0}
                     step="any"
-                    defaultValue={editing.purchase_price ?? 0}
+                    value={purchasePriceInput}
+                    onChange={(e) => setPurchasePriceInput(e.target.value)}
+                    placeholder="Cost / purchase price"
                   />
                 </label>
                 <label>
@@ -4209,6 +4223,7 @@ function AdminProducts({
                   <input
                     name="selling_price"
                     type="number"
+                    min={0}
                     step="any"
                     value={sellingPriceInput}
                     onChange={(e) => {
@@ -4220,8 +4235,21 @@ function AdminProducts({
                         setDiscountPriceInput(String(Math.round(sellNum * (1 - pct / 100))));
                       }
                     }}
+                    placeholder="Customer retail price"
                     required
                   />
+                  {(() => {
+                    const buy = Number(purchasePriceInput || 0);
+                    const effectiveSell = Number(discountPriceInput || sellingPriceInput || 0);
+                    const profit = effectiveSell - buy;
+                    if (buy <= 0 && effectiveSell <= 0) return null;
+                    return (
+                      <small style={{ color: profit >= 0 ? 'var(--green)' : '#b83232', fontWeight: 700, marginTop: 4 }}>
+                        Est. Profit: {money(profit)}
+                        {buy > 0 ? ` (${Math.round((profit / buy) * 100)}%)` : ''}
+                      </small>
+                    );
+                  })()}
                 </label>
                 <label>
                   Offer Discount (%)
@@ -4290,6 +4318,14 @@ function AdminProducts({
                 <label className="full-field">
                   Specifications (one per line, e.g. Power: 550W)
                   <textarea name="specifications" defaultValue={editing.specifications || ''} />
+                </label>
+                <label className="full-field">
+                  Extra Info About Product (Package contents, usage notes, installation tips)
+                  <textarea
+                    name="extra_info"
+                    defaultValue={editing.extra_info || ''}
+                    placeholder="Enter any extra product information, compatibility, accessories included, or notes for customers"
+                  />
                 </label>
 
                 <div className="full-field media-box">
@@ -4662,6 +4698,7 @@ function AdminProducts({
                     <td>{p.category || 'Uncategorized'}</td>
                     <td>
                       <strong>{money(p.discount_price || p.selling_price)}</strong>
+                      <small>Buy: {money(p.purchase_price || 0)}</small>
                       {getProductOfferLabel(p) && (
                         <span className="offer-inline-pill" style={{ display: 'inline-flex', marginTop: 4 }}>
                           {getProductOfferLabel(p)}

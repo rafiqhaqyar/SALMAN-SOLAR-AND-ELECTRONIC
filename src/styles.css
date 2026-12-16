@@ -456,3 +456,6 @@
   .login-card{padding:24px 20px}
   .admin-top-actions .btn{height:34px;padding:0 10px;font-size:11px}
 }
+.product-extra-info{display:block!important;grid-template-columns:none!important;margin-top:16px;padding:16px;border-radius:8px;background:#f7faf8;border:1px solid var(--line)}
+.product-extra-info h3{margin:0 0 8px;font-size:16px;color:var(--ink)}
+.product-extra-info p{margin:0;white-space:pre-line;color:var(--muted);line-height:1.65;font-size:14px}

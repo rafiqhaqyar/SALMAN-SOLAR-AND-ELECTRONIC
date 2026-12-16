@@ -112,6 +112,7 @@ const formatProduct = (p) => ({
   min_stock: Number(p.min_stock || 0),
   offer_percent: Number(p.offer_percent || 0),
   offer_label: String(p.offer_label || ''),
+  extra_info: String(p.extra_info || ''),
   featured: toFlag(p.featured, 0),
   best_selling: toFlag(p.best_selling, 0),
   published: toFlag(p.published, 1),
@@ -1341,11 +1342,11 @@ app.post('/api/admin/products', auth, async (req, res) => {
 
     const { rows } = await query(
       `INSERT INTO public.products (
-        name, slug, category_id, brand, model, sku, short_description, description, specifications,
+        name, slug, category_id, brand, model, sku, short_description, description, specifications, extra_info,
         purchase_price, selling_price, discount_price, offer_percent, offer_label,
         stock, min_stock, warranty, images, videos,
         featured, best_selling, published
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19::jsonb, $20, $21, $22)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20::jsonb, $21, $22, $23)
       RETURNING id`,
       [
         name,
@@ -1357,6 +1358,7 @@ app.post('/api/admin/products', auth, async (req, res) => {
         b.short_description || '',
         b.description || '',
         b.specifications || '',
+        String(b.extra_info || '').trim(),
         Number(b.purchase_price || 0),
         sellingPrice,
         discountPrice,
@@ -1411,12 +1413,12 @@ app.put('/api/admin/products/:id', auth, async (req, res) => {
     await query(
       `UPDATE public.products SET
         name = $1, slug = $2, category_id = $3, brand = $4, model = $5, sku = $6,
-        short_description = $7, description = $8, specifications = $9,
-        purchase_price = $10, selling_price = $11, discount_price = $12,
-        offer_percent = $13, offer_label = $14,
-        stock = $15, min_stock = $16, warranty = $17, images = $18::jsonb, videos = $19::jsonb,
-        featured = $20, best_selling = $21, published = $22
-       WHERE id = $23`,
+        short_description = $7, description = $8, specifications = $9, extra_info = $10,
+        purchase_price = $11, selling_price = $12, discount_price = $13,
+        offer_percent = $14, offer_label = $15,
+        stock = $16, min_stock = $17, warranty = $18, images = $19::jsonb, videos = $20::jsonb,
+        featured = $21, best_selling = $22, published = $23
+       WHERE id = $24`,
       [
         name,
         slug,
@@ -1427,6 +1429,7 @@ app.put('/api/admin/products/:id', auth, async (req, res) => {
         b.short_description || '',
         b.description || '',
         b.specifications || '',
+        String(b.extra_info || '').trim(),
         Number(b.purchase_price || 0),
         sellingPrice,
         discountPrice,
