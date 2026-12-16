@@ -17,6 +17,8 @@ import {
   CreditCard,
   Database,
   Download,
+  Eye,
+  EyeOff,
   Fan,
   FileSpreadsheet,
   Film,
@@ -188,10 +190,49 @@ function CategoryIcon({ name, size = 20 }: { name?: string; size?: number }) {
   return <Icon size={size} />;
 }
 
+let inMemoryToken: string | null = null;
+let inMemoryRefreshToken: string | null = null;
+let inMemoryUser: string | null = null;
+
+const safeStorageGet = (key: string): string | null => {
+  try {
+    const val = localStorage.getItem(key);
+    if (val !== null) return val;
+  } catch {
+    // fallback to memory for restricted mobile browsers
+  }
+  if (key === 'admin_token') return inMemoryToken;
+  if (key === 'admin_refresh_token') return inMemoryRefreshToken;
+  if (key === 'admin_user') return inMemoryUser;
+  return null;
+};
+
+const safeStorageSet = (key: string, value: string) => {
+  if (key === 'admin_token') inMemoryToken = value;
+  if (key === 'admin_refresh_token') inMemoryRefreshToken = value;
+  if (key === 'admin_user') inMemoryUser = value;
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // keep in-memory token if storage is blocked
+  }
+};
+
+const safeStorageRemove = (key: string) => {
+  if (key === 'admin_token') inMemoryToken = null;
+  if (key === 'admin_refresh_token') inMemoryRefreshToken = null;
+  if (key === 'admin_user') inMemoryUser = null;
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+};
+
 let refreshSessionPromise: Promise<string | null> | null = null;
 
 const refreshAdminSession = async (): Promise<string | null> => {
-  const refreshToken = localStorage.getItem('admin_refresh_token');
+  const refreshToken = safeStorageGet('admin_refresh_token');
   if (!refreshToken) return null;
   if (!refreshSessionPromise) {
     refreshSessionPromise = fetch('/api/auth/refresh', {
@@ -203,9 +244,9 @@ const refreshAdminSession = async (): Promise<string | null> => {
         if (!res.ok) return null;
         const data = await res.json().catch(() => null);
         if (data?.token) {
-          localStorage.setItem('admin_token', data.token);
-          if (data.refresh_token) localStorage.setItem('admin_refresh_token', data.refresh_token);
-          if (data.user) localStorage.setItem('admin_user', JSON.stringify(data.user));
+          safeStorageSet('admin_token', data.token);
+          if (data.refresh_token) safeStorageSet('admin_refresh_token', data.refresh_token);
+          if (data.user) safeStorageSet('admin_user', JSON.stringify(data.user));
           return String(data.token);
         }
         return null;
@@ -219,9 +260,9 @@ const refreshAdminSession = async (): Promise<string | null> => {
 };
 
 const clearAdminSession = () => {
-  localStorage.removeItem('admin_token');
-  localStorage.removeItem('admin_refresh_token');
-  localStorage.removeItem('admin_user');
+  safeStorageRemove('admin_token');
+  safeStorageRemove('admin_refresh_token');
+  safeStorageRemove('admin_user');
 };
 
 const compressImageForUpload = async (file: File): Promise<File> => {
@@ -264,7 +305,7 @@ const compressImageForUpload = async (file: File): Promise<File> => {
 };
 
 const api = async (url: string, options?: RequestInit, retryAuth = true): Promise<any> => {
-  const token = localStorage.getItem('admin_token');
+  const token = safeStorageGet('admin_token');
   const isFormData = options?.body instanceof FormData;
   let res: Response;
   try {
@@ -2350,7 +2391,32 @@ function SimplePage({ kind, settings }: { kind: string; settings?: SiteSettings 
   );
 }
 
+function PasswordInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
+  const [show, setShow] = useState(false);
+  return (
+    <div className="password-field">
+      <input
+        {...props}
+        type={show ? 'text' : 'password'}
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
+      />
+      <button
+        type="button"
+        className="password-toggle"
+        onClick={() => setShow((prev) => !prev)}
+        aria-label={show ? 'Hide password' : 'Show password'}
+        title={show ? 'Hide password' : 'Show password'}
+      >
+        {show ? <EyeOff size={17} /> : <Eye size={17} />}
+      </button>
+    </div>
+  );
+}
+
 function AdminLogin({ settings }: { settings: SiteSettings }) {
+  const nav = useNavigate();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const submit = async (e: any) => {
@@ -2358,19 +2424,24 @@ function AdminLogin({ settings }: { settings: SiteSettings }) {
     setLoading(true);
     setError('');
     const f = new FormData(e.currentTarget);
+    const email = String(f.get('email') || '').trim().toLowerCase();
+    const password = String(f.get('password') || '');
     try {
       const r = await api('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ email: f.get('email'), password: f.get('password') })
+        body: JSON.stringify({ email, password })
       });
-      localStorage.setItem('admin_token', r.token);
+      if (!r?.token) {
+        throw new Error('Server did not return a login session token. Please try again.');
+      }
+      safeStorageSet('admin_token', r.token);
       if (r.refresh_token) {
-        localStorage.setItem('admin_refresh_token', r.refresh_token);
+        safeStorageSet('admin_refresh_token', r.refresh_token);
       }
       if (r.user) {
-        localStorage.setItem('admin_user', JSON.stringify(r.user));
+        safeStorageSet('admin_user', JSON.stringify(r.user));
       }
-      window.location.assign('/admin.xyz');
+      nav('/admin.xyz', { replace: true });
     } catch (x: any) {
       setError(x?.message || 'Unable to sign in. Check the server and try again.');
     } finally {
@@ -2392,11 +2463,27 @@ function AdminLogin({ settings }: { settings: SiteSettings }) {
         )}
         <label>
           Email
-          <input name="email" type="email" defaultValue="" placeholder="Enter admin or editor email" required />
+          <input
+            name="email"
+            type="email"
+            autoComplete="email"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            defaultValue=""
+            placeholder="Enter admin or editor email"
+            required
+          />
         </label>
         <label>
           Password
-          <input name="password" type="password" defaultValue="" placeholder="Enter password" required />
+          <PasswordInput
+            name="password"
+            autoComplete="current-password"
+            defaultValue=""
+            placeholder="Enter password"
+            required
+          />
         </label>
         <button className="btn btn-primary btn-lg full" disabled={loading}>
           {loading ? 'Signing in...' : 'Sign In'}
@@ -2438,12 +2525,13 @@ function Admin({
   const returnTimerRef = useRef<number | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => {
     try {
-      const saved = localStorage.getItem('admin_user');
+      const saved = safeStorageGet('admin_user');
       return saved ? JSON.parse(saved) : null;
     } catch {
       return null;
     }
   });
+  const [adminLoadError, setAdminLoadError] = useState('');
   const [data, setData] = useState<any>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -2503,32 +2591,51 @@ function Admin({
   );
 
   const loadAdminCatalog = useCallback(async () => {
+    setAdminLoadError('');
     const me = await api('/api/auth/me');
     setCurrentUser(me);
-    localStorage.setItem('admin_user', JSON.stringify(me));
-    if (me?.role === 'Super Admin') {
-      const [d, p, c] = await Promise.all([
-        api(`/api/admin/dashboard?period=${period}`),
-        api('/api/admin/products'),
-        api('/api/admin/categories')
-      ]);
-      setData(d);
-      setProducts(p);
-      setCategories(c);
-    } else {
-      const [p, c] = await Promise.all([api('/api/admin/products'), api('/api/admin/categories')]);
-      setData(null);
-      setProducts(p);
-      setCategories(c);
+    safeStorageSet('admin_user', JSON.stringify(me));
+    try {
+      if (me?.role === 'Super Admin') {
+        const [d, p, c] = await Promise.all([
+          api(`/api/admin/dashboard?period=${period}`),
+          api('/api/admin/products'),
+          api('/api/admin/categories')
+        ]);
+        setData(d);
+        setProducts(p);
+        setCategories(c);
+      } else {
+        const [p, c] = await Promise.all([api('/api/admin/products'), api('/api/admin/categories')]);
+        setData(null);
+        setProducts(p);
+        setCategories(c);
+      }
+    } catch (err: any) {
+      setAdminLoadError(err?.message || 'Unable to load some admin data. Tap Retry.');
     }
   }, [period]);
 
   useEffect(() => {
-    if (!localStorage.getItem('admin_token')) {
-      nav('/admin.xyz/login');
+    if (!safeStorageGet('admin_token')) {
+      nav('/admin.xyz/login', { replace: true });
       return;
     }
-    loadAdminCatalog().catch(() => nav('/admin.xyz/login'));
+    loadAdminCatalog().catch((err: any) => {
+      const msg = String(err?.message || '').toLowerCase();
+      if (
+        msg.includes('authentication') ||
+        msg.includes('expired') ||
+        msg.includes('invalid') ||
+        msg.includes('inactive') ||
+        msg.includes('unauthorized')
+      ) {
+        clearAdminSession();
+        nav('/admin.xyz/login', { replace: true });
+      } else {
+        setAdminLoadError(err?.message || 'Unable to connect to the server. Tap Retry.');
+      }
+    });
   }, [nav, loadAdminCatalog]);
 
   useEffect(() => {
@@ -2543,7 +2650,7 @@ function Admin({
   };
 
   const logout = async () => {
-    const token = localStorage.getItem('admin_token');
+    const token = safeStorageGet('admin_token');
     clearAdminSession();
     if (token) {
       fetch('/api/auth/logout', {
@@ -2551,7 +2658,7 @@ function Admin({
         headers: { Authorization: `Bearer ${token}` }
       }).catch(() => {});
     }
-    nav('/admin.xyz/login');
+    nav('/admin.xyz/login', { replace: true });
   };
 
   const allNavItems = [
@@ -2581,9 +2688,26 @@ function Admin({
 
   return (
     <div className="admin-shell">
+      {menu && (
+        <div
+          className="admin-sidebar-backdrop no-print"
+          onClick={() => setMenu(false)}
+          aria-hidden="true"
+        />
+      )}
       <aside className={`admin-sidebar no-print ${menu ? 'open' : ''}`}>
-        <div className="brand admin-brand">
-          <BrandLogo settings={settings} subtitleOverride="Management" />
+        <div className="admin-sidebar-head">
+          <div className="brand admin-brand">
+            <BrandLogo settings={settings} subtitleOverride="Management" />
+          </div>
+          <button
+            type="button"
+            className="admin-sidebar-close"
+            onClick={() => setMenu(false)}
+            aria-label="Close navigation menu"
+          >
+            <X size={18} />
+          </button>
         </div>
         <nav>
           {navItems.map(([name, Icon]: any) => (
@@ -2644,6 +2768,16 @@ function Admin({
             </Link>
           </div>
         </header>
+        {adminLoadError && (
+          <div className="admin-content" style={{ paddingBottom: 0 }}>
+            <div className="form-error" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span>{adminLoadError}</span>
+              <button type="button" className="btn btn-soft btn-sm" onClick={() => loadAdminCatalog().catch(() => {})}>
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
         {isAdmin && tab === 'Overview' && data && (
           <Overview
             data={data}
@@ -8549,7 +8683,7 @@ function AdminBackup({
     setMsg('');
     setErr('');
     try {
-      const token = localStorage.getItem('admin_token');
+      const token = safeStorageGet('admin_token');
       let res: Response;
       try {
         res = await fetch(endpoint, {
@@ -9361,9 +9495,9 @@ function AdminAccount({
           new_password: newPassword
         })
       });
-      if (res.token) localStorage.setItem('admin_token', res.token);
+      if (res.token) safeStorageSet('admin_token', res.token);
       if (res.user) {
-        localStorage.setItem('admin_user', JSON.stringify(res.user));
+        safeStorageSet('admin_user', JSON.stringify(res.user));
         onUserUpdated(res.user);
       }
       setCurrentPassword('');
@@ -9444,7 +9578,7 @@ function AdminAccount({
       resetUserForm();
       await loadUsers();
       const me = await api('/api/auth/me');
-      localStorage.setItem('admin_user', JSON.stringify(me));
+      safeStorageSet('admin_user', JSON.stringify(me));
       onUserUpdated(me);
     } catch (err: any) {
       setUserError(err?.message || 'Failed to save user account.');
@@ -9543,8 +9677,8 @@ function AdminAccount({
         </label>
         <label>
           Current Password (only needed to change password)
-          <input
-            type="password"
+          <PasswordInput
+            autoComplete="current-password"
             value={currentPassword}
             onChange={(e) => setCurrentPassword(e.target.value)}
             placeholder="Leave blank to keep existing password"
@@ -9552,8 +9686,8 @@ function AdminAccount({
         </label>
         <label>
           New Password (min 6 characters)
-          <input
-            type="password"
+          <PasswordInput
+            autoComplete="new-password"
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
             placeholder="Enter new password"
@@ -9561,8 +9695,8 @@ function AdminAccount({
         </label>
         <label>
           Confirm New Password
-          <input
-            type="password"
+          <PasswordInput
+            autoComplete="new-password"
             value={confirmPassword}
             onChange={(e) => setConfirmPassword(e.target.value)}
             placeholder="Repeat new password"
@@ -9635,8 +9769,8 @@ function AdminAccount({
             </label>
             <label>
               {editingUser ? 'New Password (optional)' : 'Password (min 6 characters)'}
-              <input
-                type="password"
+              <PasswordInput
+                autoComplete="new-password"
                 value={uPassword}
                 onChange={(e) => setUPassword(e.target.value)}
                 placeholder={editingUser ? 'Leave blank to keep current password' : 'Enter password'}

@@ -345,7 +345,8 @@ app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, l
 
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 15,
+  max: 30,
+  skipSuccessfulRequests: true,
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: 'Too many login attempts. Please wait 15 minutes and try again.' }
