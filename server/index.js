@@ -3758,15 +3758,386 @@ app.post(
   }
 );
 
+const SITE_ORIGIN = 'https://salmansolarandelectronics.com';
+
+const escapeHtmlAttr = (val) =>
+  String(val || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+const escapeXml = (val) =>
+  String(val || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+
+const truncateMeta = (text, maxLen = 158) => {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+};
+
+const toIsoPhone = (rawPhone) => {
+  const digits = String(rawPhone || '').replace(/[^\d+]/g, '');
+  if (!digits) return '+923052617230';
+  if (digits.startsWith('+')) return digits;
+  if (digits.startsWith('03') && digits.length === 11) return `+92${digits.slice(1)}`;
+  if (digits.startsWith('92')) return `+${digits}`;
+  return '+923052617230';
+};
+
+const toAbsoluteSiteUrl = (url, fallback) => {
+  const s = String(url || '').trim();
+  if (!s) return fallback;
+  if (s.startsWith('http://') || s.startsWith('https://')) return s;
+  if (s.startsWith('/')) return `${SITE_ORIGIN}${s}`;
+  return fallback;
+};
+
+const buildHomepageSchemas = (settingsMap = {}) => {
+  const logoUrl = toAbsoluteSiteUrl(settingsMap.logo_url, `${SITE_ORIGIN}/images/profile-logo.png`);
+  const phone = toIsoPhone(settingsMap.phone);
+  const email = String(settingsMap.email || '').trim() || 'salmansolarandelectronics@gmail.com';
+  return {
+    '@context': 'https://schema.org',
+    '@graph': [
+      {
+        '@type': 'WebSite',
+        name: 'Salman Solar & Electronics',
+        alternateName: [
+          'Salman Solar and Electronics',
+          'Salman Solar Electronics',
+          'Salman Solar',
+          'Salman Solar Bajaur'
+        ],
+        url: `${SITE_ORIGIN}/`
+      },
+      {
+        '@type': 'LocalBusiness',
+        name: 'Salman Solar & Electronics',
+        alternateName: [
+          'Salman Solar and Electronics',
+          'Salman Solar Electronics',
+          'Salman Solar'
+        ],
+        url: `${SITE_ORIGIN}/`,
+        telephone: phone,
+        email,
+        logo: logoUrl,
+        image: `${SITE_ORIGIN}/images/hero-banner.jpg`,
+        address: {
+          '@type': 'PostalAddress',
+          streetAddress: 'Pashat, Tehsil Salarzai',
+          addressLocality: 'District Bajaur',
+          addressCountry: 'Pakistan'
+        }
+      }
+    ]
+  };
+};
+
+const injectSeoMetadata = (html, seo) => {
+  const titleEsc = escapeHtmlAttr(seo.title);
+  const descEsc = escapeHtmlAttr(seo.description);
+  const robotsEsc = escapeHtmlAttr(seo.robots || 'index, follow');
+  const ogTypeEsc = escapeHtmlAttr(seo.ogType || 'website');
+  const ogImgEsc = escapeHtmlAttr(seo.ogImage || `${SITE_ORIGIN}/images/hero-banner.jpg`);
+  const canonicalUrl = seo.canonical || '';
+  const canonicalEsc = escapeHtmlAttr(canonicalUrl);
+  const canonicalTag = canonicalUrl ? `<link rel="canonical" href="${canonicalEsc}" />` : '';
+  const ogUrlTag = canonicalUrl ? `<meta property="og:url" content="${canonicalEsc}" />` : '';
+  const jsonLdBlock = seo.jsonLd
+    ? `<script type="application/ld+json" data-seo-schema="true">\n${JSON.stringify(seo.jsonLd).replace(/</g, '\\u003c')}\n    </script>`
+    : '';
+
+  return html
+    .replace(/<title>[\s\S]*?<\/title>/i, `<title>${titleEsc}</title>`)
+    .replace(
+      /<meta\s+name="description"[\s\S]*?\/>/i,
+      `<meta name="description" content="${descEsc}" />`
+    )
+    .replace(/<meta\s+name="robots"[\s\S]*?\/>/i, `<meta name="robots" content="${robotsEsc}" />`)
+    .replace(/<link\s+rel="canonical"[\s\S]*?\/>/i, canonicalTag)
+    .replace(/<meta\s+property="og:type"[\s\S]*?\/>/i, `<meta property="og:type" content="${ogTypeEsc}" />`)
+    .replace(/<meta\s+property="og:title"[\s\S]*?\/>/i, `<meta property="og:title" content="${titleEsc}" />`)
+    .replace(
+      /<meta\s+property="og:description"[\s\S]*?\/>/i,
+      `<meta property="og:description" content="${descEsc}" />`
+    )
+    .replace(/<meta\s+property="og:url"[\s\S]*?\/>/i, ogUrlTag)
+    .replace(/<meta\s+property="og:image"[\s\S]*?\/>/i, `<meta property="og:image" content="${ogImgEsc}" />`)
+    .replace(/<meta\s+name="twitter:title"[\s\S]*?\/>/i, `<meta name="twitter:title" content="${titleEsc}" />`)
+    .replace(
+      /<meta\s+name="twitter:description"[\s\S]*?\/>/i,
+      `<meta name="twitter:description" content="${descEsc}" />`
+    )
+    .replace(/<meta\s+name="twitter:image"[\s\S]*?\/>/i, `<meta name="twitter:image" content="${ogImgEsc}" />`)
+    .replace(/<!-- SEO_JSONLD_START -->[\s\S]*?<!-- SEO_JSONLD_END -->/i, jsonLdBlock);
+};
+
+// Search Engine Crawler Endpoints (robots.txt & live dynamic sitemap.xml)
+app.get('/robots.txt', (_req, res) => {
+  res.type('text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(
+    [
+      'User-agent: *',
+      'Allow: /',
+      'Allow: /images/',
+      'Disallow: /admin',
+      'Disallow: /admin.xyz',
+      'Disallow: /api/',
+      'Disallow: /cart',
+      'Disallow: /checkout',
+      '',
+      `Sitemap: ${SITE_ORIGIN}/sitemap.xml`
+    ].join('\n')
+  );
+});
+
+app.get('/sitemap.xml', async (_req, res) => {
+  try {
+    const { rows } = await query(
+      'SELECT slug, created_at FROM public.products WHERE published = TRUE ORDER BY id DESC'
+    ).catch(() => ({ rows: [] }));
+
+    const staticPages = [
+      { path: '/', changefreq: 'daily', priority: '1.0' },
+      { path: '/products', changefreq: 'daily', priority: '0.9' },
+      { path: '/services', changefreq: 'weekly', priority: '0.8' },
+      { path: '/projects', changefreq: 'weekly', priority: '0.8' },
+      { path: '/about', changefreq: 'monthly', priority: '0.7' },
+      { path: '/contact', changefreq: 'monthly', priority: '0.7' }
+    ];
+
+    const urlEntries = staticPages.map(
+      (page) =>
+        `  <url>\n    <loc>${escapeXml(`${SITE_ORIGIN}${page.path}`)}</loc>\n    <changefreq>${page.changefreq}</changefreq>\n    <priority>${page.priority}</priority>\n  </url>`
+    );
+
+    for (const row of rows) {
+      if (!row.slug) continue;
+      const lastmod = row.created_at ? new Date(row.created_at).toISOString().slice(0, 10) : '';
+      urlEntries.push(
+        `  <url>\n    <loc>${escapeXml(`${SITE_ORIGIN}/products/${encodeURIComponent(row.slug)}`)}</loc>${
+          lastmod ? `\n    <lastmod>${lastmod}</lastmod>` : ''
+        }\n    <changefreq>weekly</changefreq>\n    <priority>0.8</priority>\n  </url>`
+      );
+    }
+
+    res.type('application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlEntries.join('\n')}\n</urlset>\n`
+    );
+  } catch (err) {
+    res.status(500).type('text/plain').send('Unable to generate sitemap');
+  }
+});
+
 // Serve built React frontend in production (Hostinger Node.js hosting)
 if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
+  const indexHtmlPath = path.join(DIST_DIR, 'index.html');
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (req.path === '/index.html') {
+      return res.redirect(301, '/');
+    }
+    if (
+      req.path.length > 1 &&
+      req.path.endsWith('/') &&
+      !req.path.startsWith('/api/') &&
+      !req.path.startsWith('/uploads/')
+    ) {
+      const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+      return res.redirect(301, `${req.path.replace(/\/+$/, '') || '/'}${qs}`);
+    }
+    next();
+  });
   app.use(
     '/assets',
     express.static(path.join(DIST_DIR, 'assets'), { maxAge: '1y', immutable: true })
   );
-  app.use(express.static(DIST_DIR));
-  app.get(/^(?!\/api(?:\/|$)|\/uploads(?:\/|$)).*/, (_req, res) => {
-    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  app.use(express.static(DIST_DIR, { index: false }));
+
+  app.get(/^(?!\/api(?:\/|$)|\/uploads(?:\/|$)).*/, async (req, res) => {
+    try {
+      const templateHtml = fs.readFileSync(indexHtmlPath, 'utf8');
+      const reqPath = req.path || '/';
+
+      if (
+        reqPath === '/admin.xyz' ||
+        reqPath.startsWith('/admin.xyz/') ||
+        reqPath === '/admin' ||
+        reqPath.startsWith('/admin/') ||
+        reqPath === '/cart' ||
+        reqPath === '/checkout'
+      ) {
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+        return res.status(200).send(
+          injectSeoMetadata(templateHtml, {
+            title: reqPath.includes('admin')
+              ? 'Admin Portal | Salman Solar & Electronics'
+              : 'Shopping Cart & Checkout | Salman Solar & Electronics',
+            description: 'Private store management and checkout page.',
+            robots: 'noindex, nofollow',
+            canonical: ''
+          })
+        );
+      }
+
+      if (reqPath === '/') {
+        const { rows: setRows } = await query('SELECT "key", "value" FROM public.settings').catch(() => ({
+          rows: []
+        }));
+        const settingsMap = Object.fromEntries(setRows.map((r) => [r.key, r.value]));
+        return res.status(200).send(
+          injectSeoMetadata(templateHtml, {
+            title: 'Salman Solar & Electronics | Solar & Electronics Store in Bajaur',
+            description:
+              'Salman Solar & Electronics in Pashat, Salarzai, Bajaur offers solar panels, inverters and batteries, electronics and home appliances, online shopping and installation services.',
+            robots: 'index, follow',
+            canonical: `${SITE_ORIGIN}/`,
+            ogType: 'website',
+            ogImage: `${SITE_ORIGIN}/images/hero-banner.jpg`,
+            jsonLd: buildHomepageSchemas(settingsMap)
+          })
+        );
+      }
+
+      if (reqPath === '/products') {
+        return res.status(200).send(
+          injectSeoMetadata(templateHtml, {
+            title: 'Solar Panels, Inverters, Batteries & Electronics | Salman Solar & Electronics',
+            description:
+              'Browse solar panels, hybrid inverters, lithium and tubular batteries, electronics and home appliances at Salman Solar & Electronics in Pashat, Salarzai, Bajaur.',
+            robots: 'index, follow',
+            canonical: `${SITE_ORIGIN}/products`,
+            ogType: 'website',
+            ogImage: `${SITE_ORIGIN}/images/hero-banner.jpg`
+          })
+        );
+      }
+
+      if (reqPath.startsWith('/products/')) {
+        const slug = decodeURIComponent(reqPath.slice('/products/'.length)).split('/')[0];
+        const { rows } = await query(
+          `SELECT p.*, c.name AS category
+           FROM public.products p
+           LEFT JOIN public.categories c ON c.id = p.category_id
+           WHERE p.slug = $1 AND p.published = TRUE
+           LIMIT 1`,
+          [slug]
+        ).catch(() => ({ rows: [] }));
+
+        const p = rows[0];
+        if (!p) {
+          res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+          return res.status(404).send(
+            injectSeoMetadata(templateHtml, {
+              title: 'Product Not Found | Salman Solar & Electronics',
+              description: 'The requested product could not be found at Salman Solar & Electronics.',
+              robots: 'noindex, nofollow',
+              canonical: ''
+            })
+          );
+        }
+
+        const imgs = parseMedia(p.images);
+        const prodImg = toAbsoluteSiteUrl(imgs[0], `${SITE_ORIGIN}/images/hero-banner.jpg`);
+        const prodCanonical = `${SITE_ORIGIN}/products/${encodeURIComponent(p.slug)}`;
+        const prodDesc = truncateMeta(
+          p.short_description ||
+            p.description ||
+            `${p.name}${p.category ? ` in ${p.category}` : ''} available at Salman Solar & Electronics in Pashat, Salarzai, Bajaur.`
+        );
+        const activePrice = Number(p.discount_price || p.selling_price || 0);
+        const productSchema = {
+          '@context': 'https://schema.org',
+          '@type': 'Product',
+          name: p.name,
+          description: prodDesc,
+          image: imgs.length ? imgs.map((u) => toAbsoluteSiteUrl(u, prodImg)) : [prodImg],
+          ...(p.sku ? { sku: p.sku } : {}),
+          ...(p.brand ? { brand: { '@type': 'Brand', name: p.brand } } : {}),
+          offers: {
+            '@type': 'Offer',
+            url: prodCanonical,
+            priceCurrency: 'PKR',
+            price: activePrice,
+            availability:
+              Number(p.stock || 0) > 0
+                ? 'https://schema.org/InStock'
+                : 'https://schema.org/OutOfStock'
+          }
+        };
+
+        return res.status(200).send(
+          injectSeoMetadata(templateHtml, {
+            title: `${p.name} | Salman Solar & Electronics`,
+            description: prodDesc,
+            robots: 'index, follow',
+            canonical: prodCanonical,
+            ogType: 'product',
+            ogImage: prodImg,
+            jsonLd: productSchema
+          })
+        );
+      }
+
+      const staticRouteSeo = {
+        '/services': {
+          title: 'Solar Installation Services in Bajaur | Salman Solar & Electronics',
+          description:
+            'Book 8-panel, 12-panel, 16-panel, commercial and inverter solar installation services in Pashat, Salarzai, Bajaur with Salman Solar & Electronics.'
+        },
+        '/projects': {
+          title: 'Completed Solar & Electronics Projects | Salman Solar & Electronics',
+          description:
+            'View completed solar panel, inverter and battery installation projects delivered by Salman Solar & Electronics across Bajaur.'
+        },
+        '/about': {
+          title: 'About Salman Solar & Electronics | Pashat, Salarzai, Bajaur',
+          description:
+            'Official store info for Salman Solar & Electronics in Pashat, Tehsil Salarzai, District Bajaur — genuine solar systems, electronics and appliances.'
+        },
+        '/contact': {
+          title: 'Contact Salman Solar & Electronics | Bajaur Store & WhatsApp',
+          description:
+            'Contact Salman Solar & Electronics at Pashat, Tehsil Salarzai, District Bajaur. Call +923052617230 or email salmansolarandelectronics@gmail.com.'
+        }
+      };
+
+      const matched = staticRouteSeo[reqPath];
+      if (matched) {
+        return res.status(200).send(
+          injectSeoMetadata(templateHtml, {
+            title: matched.title,
+            description: matched.description,
+            robots: 'index, follow',
+            canonical: `${SITE_ORIGIN}${reqPath}`,
+            ogType: 'website',
+            ogImage: `${SITE_ORIGIN}/images/hero-banner.jpg`
+          })
+        );
+      }
+
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      return res.status(404).send(
+        injectSeoMetadata(templateHtml, {
+          title: 'Page Not Found | Salman Solar & Electronics',
+          description: 'The requested page could not be found at Salman Solar & Electronics.',
+          robots: 'noindex, nofollow',
+          canonical: ''
+        })
+      );
+    } catch {
+      return res.sendFile(indexHtmlPath);
+    }
   });
 }
 

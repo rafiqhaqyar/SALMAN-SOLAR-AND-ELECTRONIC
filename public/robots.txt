@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+Allow: /images/
+Disallow: /admin
+Disallow: /admin.xyz
+Disallow: /api/
+Disallow: /cart
+Disallow: /checkout
+
+Sitemap: https://salmansolarandelectronics.com/sitemap.xml
